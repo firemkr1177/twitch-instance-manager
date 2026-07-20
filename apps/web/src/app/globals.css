@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink-950: #0a0a0f;
+  --color-ink-900: #101018;
+  --color-ink-850: #16161f;
+  --color-ink-800: #1d1d28;
+  --color-ink-700: #2a2a38;
+  --color-ink-500: #6b6b80;
+  --color-ink-300: #a5a5b8;
+  --color-grape-400: #a970ff;
+  --color-grape-500: #9147ff;
+  --color-grape-600: #772ce8;
+  --color-live: #eb0400;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background: var(--color-ink-950);
+  color: #efeff1;
+  font-family:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Thin scrollbars keep the chat column from feeling cramped. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ink-700) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--color-ink-700);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}

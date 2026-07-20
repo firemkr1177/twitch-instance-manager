@@ -1,0 +1,22 @@
+{
+  "name": "twitch-instance-manager",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/web",
+    "apps/relay"
+  ],
+  "scripts": {
+    "dev": "concurrently -n web,relay -c cyan,magenta \"npm:dev:web\" \"npm:dev:relay\"",
+    "dev:web": "npm --workspace apps/web run dev",
+    "dev:relay": "npm --workspace apps/relay run dev",
+    "build": "npm --workspace apps/relay run build && npm --workspace apps/web run build",
+    "typecheck": "npm --workspace apps/web run typecheck && npm --workspace apps/relay run typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
