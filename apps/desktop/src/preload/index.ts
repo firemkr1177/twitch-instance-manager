@@ -6,6 +6,8 @@ const api = {
   select: (slot: number) => ipcRenderer.invoke("account:select", slot),
   step: (delta: number) => ipcRenderer.invoke("account:step", delta),
   add: (): Promise<number | null> => ipcRenderer.invoke("account:add"),
+  enable: (slot: number): Promise<boolean> =>
+    ipcRenderer.invoke("account:enable", slot),
   remove: (slot: number) => ipcRenderer.invoke("account:remove", slot),
   rename: (slot: number, label: string) =>
     ipcRenderer.invoke("account:rename", slot, label),

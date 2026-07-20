@@ -57,6 +57,15 @@ export class Store {
     this.write();
   }
 
+  /** Claims one specific slot. Returns false if it is taken or out of range. */
+  addSlotAt(slot: number): boolean {
+    if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) return false;
+    if (this.data.slots.includes(slot)) return false;
+    this.data.slots.push(slot);
+    this.write();
+    return true;
+  }
+
   /** Claims the lowest free slot so removing #3 refills 3, not 13. */
   addSlot(): number | null {
     const taken = new Set(this.data.slots);

@@ -7,6 +7,7 @@ interface AccountSlot {
   label: string;
   login: string | null;
   signedIn: boolean;
+  configured: boolean;
 }
 
 interface AppState {
@@ -20,6 +21,7 @@ interface Api {
   select(slot: number): Promise<void>;
   step(delta: number): Promise<void>;
   add(): Promise<number | null>;
+  enable(slot: number): Promise<boolean>;
   remove(slot: number): Promise<void>;
   rename(slot: number, label: string): Promise<void>;
   login(slot: number): Promise<void>;
@@ -32,12 +34,19 @@ const api = (window as unknown as { api: Api }).api;
 
 const chips = document.getElementById("chips") as HTMLDivElement;
 const active = document.getElementById("active") as HTMLDivElement;
-const channelInput = document.getElementById("channel-input") as HTMLInputElement;
-const channelForm = document.getElementById("channel-form") as HTMLFormElement;
+const count = document.getElementById("count") as HTMLSpanElement;
+const channelName = document.getElementById("channel-name") as HTMLSpanElement;
+const openSettings = document.getElementById("open-settings") as HTMLButtonElement;
 const prevButton = document.getElementById("prev") as HTMLButtonElement;
 const nextButton = document.getElementById("next") as HTMLButtonElement;
 
-const MAX_SLOTS = 12;
+const settings = document.getElementById("settings") as HTMLDivElement;
+const streamerInput = document.getElementById("streamer-input") as HTMLInputElement;
+const settingsError = document.getElementById("settings-error") as HTMLParagraphElement;
+const settingsSave = document.getElementById("settings-save") as HTMLButtonElement;
+const settingsCancel = document.getElementById("settings-cancel") as HTMLButtonElement;
+
+let current: AppState | null = null;
 
 /** Slots 1–9 use their digit; 10, 11, 12 use 0, -, = . */
 function keyLabel(slot: number): string {
@@ -47,15 +56,20 @@ function keyLabel(slot: number): string {
   return "=";
 }
 
+// --- Active account banner -------------------------------------------------
+
 function renderActive(state: AppState): void {
   active.innerHTML = "";
-  const account = state.accounts.find((a) => a.slot === state.selectedSlot);
+  const account = state.accounts.find(
+    (a) => a.slot === state.selectedSlot && a.configured,
+  );
 
   if (!account) {
     const empty = document.createElement("span");
     empty.className = "empty";
-    empty.textContent =
-      state.accounts.length === 0 ? "No accounts yet — add one" : "No account selected";
+    empty.textContent = state.accounts.some((a) => a.configured)
+      ? "No account selected"
+      : "No accounts yet — click a slot below";
     active.appendChild(empty);
     return;
   }
@@ -94,11 +108,23 @@ function renderActive(state: AppState): void {
   active.appendChild(status);
 }
 
+// --- Slot grid -------------------------------------------------------------
+
 function renderChips(state: AppState): void {
   chips.innerHTML = "";
 
   for (const account of state.accounts) {
     const chip = document.createElement("button");
+
+    if (!account.configured) {
+      chip.className = "chip empty-slot";
+      chip.textContent = keyLabel(account.slot);
+      chip.title = `Add an account in slot ${account.slot}`;
+      chip.addEventListener("click", () => void api.enable(account.slot));
+      chips.appendChild(chip);
+      continue;
+    }
+
     chip.className = "chip" + (account.slot === state.selectedSlot ? " active" : "");
     chip.title = `${account.label} — Alt+${keyLabel(account.slot)}`;
 
@@ -107,6 +133,7 @@ function renderChips(state: AppState): void {
     key.textContent = keyLabel(account.slot);
 
     const name = document.createElement("span");
+    name.className = "name";
     name.textContent = account.label;
 
     chip.appendChild(key);
@@ -130,26 +157,59 @@ function renderChips(state: AppState): void {
 
     chips.appendChild(chip);
   }
-
-  if (state.accounts.length < MAX_SLOTS) {
-    const add = document.createElement("button");
-    add.className = "chip add";
-    add.textContent = "+ account";
-    add.addEventListener("click", () => void api.add());
-    chips.appendChild(add);
-  }
 }
 
 function render(state: AppState): void {
-  if (document.activeElement !== channelInput) channelInput.value = state.channel;
+  current = state;
+  channelName.textContent = state.channel || "—";
+  const configured = state.accounts.filter((a) => a.configured).length;
+  count.textContent = `${configured} of ${state.accounts.length} accounts`;
   renderActive(state);
   renderChips(state);
 }
 
-channelForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  const value = channelInput.value.trim();
-  if (value) void api.setChannel(value);
+// --- Settings --------------------------------------------------------------
+
+function showSettings(): void {
+  settingsError.classList.add("hidden");
+  streamerInput.value = current?.channel ?? "";
+  settings.classList.remove("hidden");
+  streamerInput.focus();
+  streamerInput.select();
+}
+
+function hideSettings(): void {
+  settings.classList.add("hidden");
+}
+
+function saveSettings(): void {
+  const raw = streamerInput.value.trim().replace(/^@/, "");
+  // Accept a pasted URL as well as a bare username.
+  const value = raw.replace(/^(?:https?:\/\/)?(?:www\.)?twitch\.tv\//i, "").split(/[/?#]/)[0] ?? "";
+
+  // Twitch logins: 4–25 chars, letters/digits/underscore.
+  if (!/^[a-zA-Z0-9_]{4,25}$/.test(value)) {
+    settingsError.textContent =
+      "Enter a valid Twitch username (4–25 letters, numbers or underscores).";
+    settingsError.classList.remove("hidden");
+    return;
+  }
+
+  void api.setChannel(value);
+  hideSettings();
+}
+
+openSettings.addEventListener("click", showSettings);
+settingsCancel.addEventListener("click", hideSettings);
+settingsSave.addEventListener("click", saveSettings);
+
+streamerInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") saveSettings();
+  if (event.key === "Escape") hideSettings();
+});
+
+settings.addEventListener("click", (event) => {
+  if (event.target === settings) hideSettings();
 });
 
 prevButton.addEventListener("click", () => void api.step(-1));

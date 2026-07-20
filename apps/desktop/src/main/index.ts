@@ -46,16 +46,23 @@ async function loginNameFor(slot: number): Promise<string | null> {
 }
 
 async function buildState(): Promise<AppState> {
+  // Always report all 12 slots. The grid then shows the full capacity up
+  // front instead of revealing it one click at a time.
+  const configured = new Set(store.slots);
   const accounts: AccountSlot[] = [];
-  for (const slot of store.slots) {
-    const login = await loginNameFor(slot);
+
+  for (let slot = 1; slot <= MAX_SLOTS; slot += 1) {
+    const isConfigured = configured.has(slot);
+    const login = isConfigured ? await loginNameFor(slot) : null;
     accounts.push({
       slot,
       login,
       signedIn: login !== null,
-      label: store.labelFor(slot) ?? login ?? `Account ${slot}`,
+      configured: isConfigured,
+      label: store.labelFor(slot) ?? login ?? `Slot ${slot}`,
     });
   }
+
   return { channel: store.channel, selectedSlot, accounts };
 }
 
@@ -171,6 +178,15 @@ ipcMain.handle("account:add", async () => {
   selectSlot(slot);
   await pushState();
   return slot;
+});
+
+/** Claim one specific empty slot, so clicking tile 7 gives you slot 7. */
+ipcMain.handle("account:enable", async (_event, slot: number) => {
+  if (!views || !store.addSlotAt(slot)) return false;
+  views.ensureChat(slot, store.channel);
+  selectSlot(slot);
+  await pushState();
+  return true;
 });
 
 ipcMain.handle("account:remove", async (_event, slot: number) => {

@@ -12,7 +12,8 @@
 
   --header-height: 52px;
   --rail-width: 360px;
-  --switcher-height: 112px;
+  /* Must stay in sync with LAYOUT.switcherHeight in shared/types.ts. */
+  --switcher-height: 188px;
 }
 
 * {
@@ -57,30 +58,47 @@ kbd {
   white-space: nowrap;
 }
 
-#channel-form {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .prefix {
   color: var(--ink-500);
   font-size: 12px;
 }
 
-#channel-input {
-  width: 160px;
+/* Channel is a button, not a bare input: it reads as the current target and
+   as the way to change it. */
+.channel-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   background: var(--ink-850);
   border: 1px solid var(--ink-700);
-  border-radius: 6px;
-  color: inherit;
-  padding: 6px 8px;
-  font: inherit;
-  outline: none;
+  border-radius: 999px;
+  padding: 5px 12px 5px 10px;
+  cursor: pointer;
 }
 
-#channel-input:focus {
+.channel-pill:hover {
   border-color: var(--grape-500);
+}
+
+.channel-pill .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--grape-500);
+  flex-shrink: 0;
+}
+
+#channel-name {
+  font-weight: 600;
+  color: #efeff1;
+}
+
+.channel-pill .gear {
+  color: var(--ink-500);
+  font-size: 11px;
+  border-left: 1px solid var(--ink-700);
+  padding-left: 8px;
+  margin-left: 2px;
 }
 
 button {
@@ -96,17 +114,6 @@ button {
 button:hover {
   border-color: var(--grape-500);
   color: #fff;
-}
-
-#channel-form button {
-  background: var(--grape-500);
-  border-color: var(--grape-500);
-  color: #fff;
-  font-weight: 600;
-}
-
-#channel-form button:hover {
-  background: var(--grape-600);
 }
 
 .hint {
@@ -193,9 +200,25 @@ button:hover {
   color: var(--ink-500);
 }
 
-.chips {
+.rail-meta {
   display: flex;
-  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ink-500);
+  font-size: 10px;
+}
+
+.rail-meta .tip {
+  opacity: 0.75;
+  text-align: right;
+}
+
+/* Fixed 4-column grid: all 12 slots are visible at once, so the capacity is
+   obvious without clicking anything. */
+.chips {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
   gap: 4px;
   overflow-y: auto;
 }
@@ -232,7 +255,132 @@ button:hover {
   color: #fbbf24;
 }
 
-.chip.add {
+.chip .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Empty slot: visible but clearly unclaimed. */
+.chip.empty-slot {
   border: 1px dashed var(--ink-700);
   background: transparent;
+  color: var(--ink-500);
+  justify-content: center;
+}
+
+.chip.empty-slot:hover {
+  border-color: var(--grape-500);
+  border-style: solid;
+  color: var(--grape-400);
+}
+
+/* --- Settings overlay ---------------------------------------------------- */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.overlay.hidden {
+  display: none;
+}
+
+.dialog {
+  width: 420px;
+  max-width: calc(100vw - 32px);
+  background: var(--ink-900);
+  border: 1px solid var(--ink-700);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+.dialog h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 16px;
+}
+
+.field {
+  display: block;
+  margin-bottom: 16px;
+}
+
+.field .label {
+  display: block;
+  color: var(--ink-500);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 6px;
+}
+
+.input-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--ink-850);
+  border: 1px solid var(--ink-700);
+  border-radius: 6px;
+  padding: 0 10px;
+}
+
+.input-row:focus-within {
+  border-color: var(--grape-500);
+}
+
+.input-row input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  outline: none;
+  padding: 9px 0;
+}
+
+.field .help {
+  display: block;
+  color: var(--ink-500);
+  font-size: 11px;
+  line-height: 1.5;
+  margin-top: 7px;
+}
+
+.error {
+  background: rgba(239, 68, 68, 0.12);
+  border-radius: 6px;
+  color: #fca5a5;
+  font-size: 12px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+}
+
+.error.hidden {
+  display: none;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.actions .primary {
+  background: var(--grape-500);
+  border-color: var(--grape-500);
+  color: #fff;
+  font-weight: 600;
+}
+
+.actions .primary:hover {
+  background: var(--grape-600);
 }

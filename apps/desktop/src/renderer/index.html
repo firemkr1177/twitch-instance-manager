@@ -12,11 +12,14 @@
   <body>
     <header id="header">
       <span class="brand">Instance Manager</span>
-      <form id="channel-form">
+
+      <button id="open-settings" class="channel-pill" title="Change streamer">
+        <span class="dot"></span>
         <span class="prefix">twitch.tv/</span>
-        <input id="channel-input" spellcheck="false" autocomplete="off" />
-        <button type="submit">Open</button>
-      </form>
+        <span id="channel-name">—</span>
+        <span class="gear">Settings</span>
+      </button>
+
       <span id="hint" class="hint">
         <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd> switch ·
         <kbd>Alt</kbd>+<kbd>←</kbd><kbd>→</kbd> prev / next
@@ -31,8 +34,43 @@
         </div>
         <button id="next" class="step" title="Next account (Alt+Right)">→</button>
       </div>
+      <div class="rail-meta">
+        <span id="count">0 of 12 accounts</span>
+        <span class="tip">click an empty slot to add · right-click to remove</span>
+      </div>
       <div id="chips" class="chips"></div>
     </section>
+
+    <!-- Settings ---------------------------------------------------------- -->
+    <div id="settings" class="overlay hidden">
+      <div class="dialog">
+        <h2>Settings</h2>
+
+        <label class="field">
+          <span class="label">Streamer username</span>
+          <div class="input-row">
+            <span class="prefix">twitch.tv/</span>
+            <input
+              id="streamer-input"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="firemkr"
+            />
+          </div>
+          <span class="help">
+            The channel every account watches and chats in. Changing it reloads
+            the stream and all connected chats.
+          </span>
+        </label>
+
+        <p id="settings-error" class="error hidden"></p>
+
+        <div class="actions">
+          <button id="settings-cancel" type="button">Cancel</button>
+          <button id="settings-save" type="button" class="primary">Save</button>
+        </div>
+      </div>
+    </div>
 
     <script src="renderer.js"></script>
   </body>

@@ -7,6 +7,9 @@ export interface AccountSlot {
   /** Twitch username read from the partition's `login` cookie, if signed in. */
   login: string | null;
   signedIn: boolean;
+  /** False for slots that exist in the UI but have no session yet. All 12 are
+   *  always returned so the grid shows what is available, not just what is used. */
+  configured: boolean;
 }
 
 export interface AppState {
@@ -30,5 +33,9 @@ export const VIEWER_PARTITION = "persist:tim-viewer";
 export const LAYOUT = {
   headerHeight: 52,
   railWidth: 360,
-  switcherHeight: 112,
+  // Fits three rows of four slot chips with ~20px of headroom. Measured at
+  // 168px the grid fit exactly, which clipped on any taller chip, so this
+  // carries slack for longer labels and different font metrics.
+  // Must stay in sync with --switcher-height in renderer/styles.css.
+  switcherHeight: 188,
 } as const;
