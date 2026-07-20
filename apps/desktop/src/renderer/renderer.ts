@@ -27,6 +27,7 @@ interface Api {
   login(slot: number): Promise<void>;
   signOut(slot: number): Promise<void>;
   setChannel(channel: string): Promise<void>;
+  setOverlay(open: boolean): Promise<void>;
   onState(handler: (state: AppState) => void): void;
 }
 
@@ -174,12 +175,16 @@ function showSettings(): void {
   settingsError.classList.add("hidden");
   streamerInput.value = current?.channel ?? "";
   settings.classList.remove("hidden");
-  streamerInput.focus();
-  streamerInput.select();
+  // Without this the dialog renders behind the native stream view.
+  void api.setOverlay(true).then(() => {
+    streamerInput.focus();
+    streamerInput.select();
+  });
 }
 
 function hideSettings(): void {
   settings.classList.add("hidden");
+  void api.setOverlay(false);
 }
 
 function saveSettings(): void {

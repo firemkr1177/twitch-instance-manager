@@ -140,6 +140,12 @@ export class ViewManager {
     return this.chats.has(slot);
   }
 
+  /** Hand keyboard focus back to the visible chat, e.g. after closing a dialog. */
+  focusSelected(): void {
+    if (this.attached === null) return;
+    this.chats.get(this.attached)?.webContents.focus();
+  }
+
   reloadAll(channel: string): void {
     if (this.stream) void this.stream.webContents.loadURL(streamUrl(channel));
     for (const view of this.chats.values()) {

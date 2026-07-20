@@ -14,6 +14,7 @@ const api = {
   login: (slot: number) => ipcRenderer.invoke("account:login", slot),
   signOut: (slot: number) => ipcRenderer.invoke("account:signout", slot),
   setChannel: (channel: string) => ipcRenderer.invoke("channel:set", channel),
+  setOverlay: (open: boolean) => ipcRenderer.invoke("overlay:set", open),
   onState: (handler: (state: AppState) => void) => {
     ipcRenderer.on("state:changed", (_event, state: AppState) => handler(state));
   },

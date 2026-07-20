@@ -247,6 +247,25 @@ ipcMain.handle("channel:set", async (_event, channel: string) => {
   await pushState();
 });
 
+/**
+ * The chrome view is added before the stream and chat views, so those render
+ * on top of it. That is fine for the header and switcher, which sit in strips
+ * nothing covers — but a centred dialog would be hidden behind the stream.
+ * Raise the chrome above the native views while an overlay is open.
+ */
+ipcMain.handle("overlay:set", (_event, open: boolean) => {
+  if (!window || !chrome) return;
+  window.contentView.removeChildView(chrome);
+  // Re-adding appends on top; index 0 puts it back underneath.
+  if (open) {
+    window.contentView.addChildView(chrome);
+    chrome.webContents.focus();
+  } else {
+    window.contentView.addChildView(chrome, 0);
+    views?.focusSelected();
+  }
+});
+
 ipcMain.handle("layout:get", () => LAYOUT);
 ipcMain.handle("limits:get", () => ({ maxSlots: MAX_SLOTS }));
 
