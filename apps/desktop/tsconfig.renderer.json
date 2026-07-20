@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    // No imports in the renderer, so tsc emits a plain classic script. This
+    // avoids ES-module loading, which Chromium blocks over file://.
+    "module": "none",
+    "rootDir": "src/renderer",
+    "outDir": "dist/renderer",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true
+  },
+  "include": ["src/renderer/**/*.ts"]
+}

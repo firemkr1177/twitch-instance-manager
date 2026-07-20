@@ -1,0 +1,20 @@
+{
+  "name": "@tim/desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Twitch Instance Manager — desktop shell with isolated per-account sessions",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "build:ts": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
+    "build:assets": "node scripts/copy-assets.mjs",
+    "build": "npm run build:ts && npm run build:assets",
+    "dev": "npm run build && electron .",
+    "start": "electron .",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "electron": "^33.3.1",
+    "typescript": "^5.7.2"
+  }
+}

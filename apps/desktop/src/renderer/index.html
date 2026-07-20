@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; script-src 'self';"
+    />
+    <title>Twitch Instance Manager</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header id="header">
+      <span class="brand">Instance Manager</span>
+      <form id="channel-form">
+        <span class="prefix">twitch.tv/</span>
+        <input id="channel-input" spellcheck="false" autocomplete="off" />
+        <button type="submit">Open</button>
+      </form>
+      <span id="hint" class="hint">
+        <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd> switch ·
+        <kbd>Alt</kbd>+<kbd>←</kbd><kbd>→</kbd> prev / next
+      </span>
+    </header>
+
+    <section id="switcher">
+      <div class="active-row">
+        <button id="prev" class="step" title="Previous account (Alt+Left)">←</button>
+        <div id="active" class="active">
+          <span class="empty">No accounts yet</span>
+        </div>
+        <button id="next" class="step" title="Next account (Alt+Right)">→</button>
+      </div>
+      <div id="chips" class="chips"></div>
+    </section>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>

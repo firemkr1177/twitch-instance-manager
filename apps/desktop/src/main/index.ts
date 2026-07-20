@@ -1,0 +1,260 @@
+import {
+  BaseWindow,
+  BrowserWindow,
+  WebContentsView,
+  app,
+  ipcMain,
+  session,
+  shell,
+} from "electron";
+import { join } from "node:path";
+import { Store } from "./store";
+import { ViewManager } from "./views";
+import {
+  LAYOUT,
+  MAX_SLOTS,
+  partitionFor,
+  type AccountSlot,
+  type AppState,
+} from "../shared/types";
+
+/** Alt+<code> switches slots. Plain digits and arrows cannot be used: the
+ *  focus sits inside Twitch's real chat box, where they must still type and
+ *  move the caret. */
+const KEY_TO_SLOT: Record<string, number> = {
+  Digit1: 1, Digit2: 2, Digit3: 3, Digit4: 4, Digit5: 5, Digit6: 6,
+  Digit7: 7, Digit8: 8, Digit9: 9, Digit0: 10, Minus: 11, Equal: 12,
+};
+
+let window: BaseWindow | null = null;
+let chrome: WebContentsView | null = null;
+let views: ViewManager | null = null;
+let store: Store;
+let selectedSlot: number | null = null;
+
+async function loginNameFor(slot: number): Promise<string | null> {
+  // Twitch sets a plain `login` cookie alongside its auth cookie. Reading it
+  // lets us label slots automatically instead of asking the user to.
+  try {
+    const cookies = await session
+      .fromPartition(partitionFor(slot))
+      .cookies.get({ domain: ".twitch.tv", name: "login" });
+    return cookies[0]?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function buildState(): Promise<AppState> {
+  const accounts: AccountSlot[] = [];
+  for (const slot of store.slots) {
+    const login = await loginNameFor(slot);
+    accounts.push({
+      slot,
+      login,
+      signedIn: login !== null,
+      label: store.labelFor(slot) ?? login ?? `Account ${slot}`,
+    });
+  }
+  return { channel: store.channel, selectedSlot, accounts };
+}
+
+async function pushState(): Promise<void> {
+  const state = await buildState();
+  chrome?.webContents.send("state:changed", state);
+}
+
+function selectSlot(slot: number): void {
+  if (!views?.has(slot)) return;
+  selectedSlot = slot;
+  views.select(slot);
+  void pushState();
+}
+
+function stepSlot(delta: number): void {
+  const slots = store.slots;
+  if (slots.length === 0) return;
+  const current = selectedSlot === null ? -1 : slots.indexOf(selectedSlot);
+  const next = slots[(current + delta + slots.length) % slots.length];
+  if (next !== undefined) selectSlot(next);
+}
+
+/** Returns true when the key was consumed. */
+function handleShortcut(code: string): boolean {
+  const slot = KEY_TO_SLOT[code];
+  if (slot !== undefined) {
+    if (store.slots.includes(slot)) selectSlot(slot);
+    return true;
+  }
+  if (code === "ArrowLeft") {
+    stepSlot(-1);
+    return true;
+  }
+  if (code === "ArrowRight") {
+    stepSlot(1);
+    return true;
+  }
+  return false;
+}
+
+function createWindow(): void {
+  window = new BaseWindow({
+    width: 1500,
+    height: 900,
+    minWidth: 1000,
+    minHeight: 600,
+    backgroundColor: "#0a0a0f",
+    title: "Twitch Instance Manager",
+  });
+
+  chrome = new WebContentsView({
+    webPreferences: {
+      preload: join(__dirname, "..", "preload", "index.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  window.contentView.addChildView(chrome);
+  void chrome.webContents.loadFile(
+    join(__dirname, "..", "renderer", "index.html"),
+  );
+
+  chrome.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || !input.alt || input.control || input.meta) return;
+    if (handleShortcut(input.code)) event.preventDefault();
+  });
+
+  views = new ViewManager(window, handleShortcut);
+
+  const layout = () => {
+    if (!window || !chrome) return;
+    const { width, height } = window.getContentBounds();
+    // The chrome view spans the whole window; the native views are layered on
+    // top of the regions it leaves blank.
+    chrome.setBounds({ x: 0, y: 0, width, height });
+    views?.layout();
+  };
+
+  layout();
+  window.on("resize", layout);
+
+  views.ensureStream(store.channel);
+  for (const slot of store.slots) views.ensureChat(slot, store.channel);
+  const first = store.slots[0];
+  if (first !== undefined) selectSlot(first);
+
+  // Restack so the chrome sits above the native views' edges, then re-attach
+  // the selected chat above it.
+  window.on("closed", () => {
+    window = null;
+    chrome = null;
+    views = null;
+  });
+}
+
+// --- IPC -------------------------------------------------------------------
+
+ipcMain.handle("state:get", () => buildState());
+
+ipcMain.handle("account:select", (_event, slot: number) => {
+  selectSlot(slot);
+});
+
+ipcMain.handle("account:step", (_event, delta: number) => {
+  stepSlot(delta);
+});
+
+ipcMain.handle("account:add", async () => {
+  const slot = store.addSlot();
+  if (slot === null || !views) return null;
+  views.ensureChat(slot, store.channel);
+  selectSlot(slot);
+  await pushState();
+  return slot;
+});
+
+ipcMain.handle("account:remove", async (_event, slot: number) => {
+  views?.remove(slot);
+  store.removeSlot(slot);
+  if (selectedSlot === slot) {
+    selectedSlot = null;
+    const next = store.slots[0];
+    if (next !== undefined) selectSlot(next);
+  }
+  await pushState();
+});
+
+ipcMain.handle("account:rename", async (_event, slot: number, label: string) => {
+  store.setLabel(slot, label.trim().slice(0, 40) || `Account ${slot}`);
+  await pushState();
+});
+
+/**
+ * Opens Twitch's real login page inside this slot's partition. Credentials go
+ * straight to Twitch; this app never sees or stores them, and the resulting
+ * cookies stay confined to the partition.
+ */
+ipcMain.handle("account:login", async (_event, slot: number) => {
+  if (!window) return;
+  const loginWindow = new BrowserWindow({
+    width: 520,
+    height: 760,
+    parent: window as unknown as BrowserWindow,
+    modal: false,
+    title: `Sign in — slot ${slot}`,
+    webPreferences: {
+      session: session.fromPartition(partitionFor(slot)),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  await loginWindow.loadURL("https://www.twitch.tv/login");
+
+  loginWindow.on("closed", () => {
+    // Reload so the chat view picks up the new session cookies.
+    const view = views;
+    if (view?.has(slot)) view.ensureChat(slot, store.channel).webContents.reload();
+    void pushState();
+  });
+});
+
+ipcMain.handle("account:signout", async (_event, slot: number) => {
+  await session.fromPartition(partitionFor(slot)).clearStorageData();
+  views?.ensureChat(slot, store.channel).webContents.reload();
+  await pushState();
+});
+
+ipcMain.handle("channel:set", async (_event, channel: string) => {
+  store.setChannel(channel);
+  views?.reloadAll(store.channel);
+  await pushState();
+});
+
+ipcMain.handle("layout:get", () => LAYOUT);
+ipcMain.handle("limits:get", () => ({ maxSlots: MAX_SLOTS }));
+
+// --- Lifecycle -------------------------------------------------------------
+
+app.whenReady().then(() => {
+  store = new Store();
+
+  // Anything the pages try to open externally goes to the real browser rather
+  // than spawning unmanaged windows inside the app.
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setWindowOpenHandler(({ url }) => {
+      if (url.startsWith("https://")) void shell.openExternal(url);
+      return { action: "deny" };
+    });
+  });
+
+  createWindow();
+
+  app.on("activate", () => {
+    if (window === null) createWindow();
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
