@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "description": "Twitch Instance Manager — desktop shell with isolated per-account sessions",
+  "author": "firemkr",
   "main": "dist/main/index.js",
   "scripts": {
     "build:ts": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
@@ -10,11 +11,43 @@
     "build": "npm run build:ts && npm run build:assets",
     "dev": "npm run build && electron .",
     "start": "electron .",
+    "dist": "npm run build && electron-builder --win --publish never",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
+  },
+  "build": {
+    "appId": "com.firemkr.twitch-instance-manager",
+    "productName": "Twitch Instance Manager",
+    "electronVersion": "33.4.11",
+    "npmRebuild": false,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Twitch Instance Manager"
+    }
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
     "typescript": "^5.7.2"
   }
 }

@@ -3,20 +3,14 @@
   "private": true,
   "version": "0.1.0",
   "workspaces": [
-    "apps/web",
-    "apps/relay",
     "apps/desktop"
   ],
   "scripts": {
-    "dev": "concurrently -n web,relay -c cyan,magenta \"npm:dev:web\" \"npm:dev:relay\"",
-    "dev:web": "npm --workspace apps/web run dev",
-    "dev:relay": "npm --workspace apps/relay run dev",
-    "desktop": "npm --workspace apps/desktop run dev",
-    "build": "npm --workspace apps/relay run build && npm --workspace apps/web run build",
-    "typecheck": "npm --workspace apps/web run typecheck && npm --workspace apps/relay run typecheck && npm --workspace apps/desktop run typecheck"
-  },
-  "devDependencies": {
-    "concurrently": "^9.1.2"
+    "dev": "npm --workspace apps/desktop run dev",
+    "start": "npm --workspace apps/desktop run start",
+    "build": "npm --workspace apps/desktop run build",
+    "dist": "npm --workspace apps/desktop run dist",
+    "typecheck": "npm --workspace apps/desktop run typecheck"
   },
   "engines": {
     "node": ">=20"
