@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MAX_SLOTS, type StoredConfig } from "../shared/types";
 
-const DEFAULTS: StoredConfig = { channel: "firemkr", labels: {}, slots: [] };
+const DEFAULTS: StoredConfig = { channel: "firemkr", labels: {}, slots: [], autoModeEnabled: false, minInterval: 10, maxInterval: 30 };
 
 export class Store {
   private data: StoredConfig;
@@ -24,6 +24,9 @@ export class Store {
         slots: (raw.slots ?? []).filter(
           (slot) => Number.isInteger(slot) && slot >= 1 && slot <= MAX_SLOTS,
         ),
+        autoModeEnabled: typeof raw.autoModeEnabled === "boolean" ? raw.autoModeEnabled : DEFAULTS.autoModeEnabled,
+        minInterval: typeof raw.minInterval === "number" ? raw.minInterval : DEFAULTS.minInterval,
+        maxInterval: typeof raw.maxInterval === "number" ? raw.maxInterval : DEFAULTS.maxInterval,
       };
     } catch {
       return { ...DEFAULTS };
@@ -41,6 +44,33 @@ export class Store {
 
   setChannel(channel: string): void {
     this.data.channel = channel.trim().toLowerCase().replace(/^@/, "");
+    this.write();
+  }
+
+  get autoModeEnabled(): boolean {
+    return this.data.autoModeEnabled;
+  }
+
+  setAutoModeEnabled(enabled: boolean): void {
+    this.data.autoModeEnabled = enabled;
+    this.write();
+  }
+
+  get minInterval(): number {
+    return this.data.minInterval;
+  }
+
+  setMinInterval(value: number): void {
+    this.data.minInterval = value;
+    this.write();
+  }
+
+  get maxInterval(): number {
+    return this.data.maxInterval;
+  }
+
+  setMaxInterval(value: number): void {
+    this.data.maxInterval = value;
     this.write();
   }
 

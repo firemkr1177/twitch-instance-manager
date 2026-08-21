@@ -13,12 +13,40 @@
     <header id="header">
       <span class="brand">Instance Manager</span>
 
-      <button id="open-settings" class="channel-pill" title="Change streamer">
+      <button id="open-settings" class="channel-pill" title="Settings">
         <span class="dot"></span>
         <span class="prefix">twitch.tv/</span>
         <span id="channel-name">—</span>
         <span class="gear">Settings</span>
       </button>
+
+      <div class="auto-mode-group">
+        <div class="auto-mode-toggle">
+          <label for="auto-mode-checkbox">Auto Mode</label>
+          <input type="checkbox" id="auto-mode-checkbox">
+          <button id="auto-mode-gear" class="gear-btn hidden" title="Auto Mode Settings">&#9881;</button>
+        </div>
+        <div id="auto-mode-settings-popover" class="popover hidden">
+          <h3>Auto Mode Settings</h3>
+          <p class="help" style="margin-bottom: 12px; font-size: 11px;">These apply when Auto Mode is turned on.</p>
+          <div class="input-row">
+            <label class="field">
+              <span class="label">Min (s)</span>
+              <input type="number" id="min-interval" min="1" step="1" />
+            </label>
+            <label class="field" style="margin-left: 10px;">
+              <span class="label">Max (s)</span>
+              <input type="number" id="max-interval" min="1" step="1" />
+            </label>
+          </div>
+          <div style="margin-top: 15px;">
+            <button id="claude-login" type="button" class="secondary">Log in to Claude</button>
+          </div>
+          <div class="actions" style="margin-top: 15px;">
+             <button id="auto-settings-save" class="primary">Save</button>
+          </div>
+        </div>
+      </div>
 
       <span id="hint" class="hint">
         <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd> switch ·

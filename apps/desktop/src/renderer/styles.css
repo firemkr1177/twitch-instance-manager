@@ -247,8 +247,63 @@ button:hover {
 }
 
 .chip .key {
-  font-weight: 700;
-  opacity: 0.7;
+  font-weight: 500;
+  gap: 8px;
+}
+
+.auto-mode-group {
+  position: relative;
+}
+
+.auto-mode-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--ink-850);
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--ink-300);
+  border: 1px solid var(--ink-700);
+}
+
+.auto-mode-toggle input {
+  margin: 0;
+  cursor: pointer;
+}
+
+.gear-btn {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  margin-left: 6px;
+  font-size: 16px;
+  color: var(--ink-300);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.gear-btn:hover {
+  color: #fff;
+}
+
+.popover {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin-top: 8px;
+  background: var(--ink-900);
+  border: 1px solid var(--ink-700);
+  border-radius: 8px;
+  padding: 16px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  z-index: 200;
+  width: 320px;
+}
+
+.popover.hidden, .gear-btn.hidden {
+  display: none !important;
 }
 
 .chip .warn {
@@ -353,6 +408,36 @@ button:hover {
   font-size: 11px;
   line-height: 1.5;
   margin-top: 7px;
+}
+
+#settings-error {
+  margin-top: 16px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--ink-700);
+  margin: 20px 0;
+}
+
+h3 {
+  margin: 0 0 4px 0;
+  font-size: 14px;
+  color: #efeff1;
+}
+
+button.secondary {
+  background: var(--ink-850);
+  color: #efeff1;
+}
+
+button.secondary:hover {
+  background: var(--ink-800);
 }
 
 .error {

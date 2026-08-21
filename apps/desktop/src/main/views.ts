@@ -160,4 +160,42 @@ export class ViewManager {
       this.chats.get(this.attached)?.setBounds(chatBounds(bounds));
     }
   }
+
+  async injectMessage(slot: number, message: string): Promise<boolean> {
+    const view = this.chats.get(slot);
+    if (!view) return false;
+
+    const script = `
+      (function() {
+        const textarea = document.querySelector('textarea[data-a-target="chat-input"]');
+        const sendBtn = document.querySelector('button[data-a-target="chat-send-button"]');
+        if (!textarea) return false;
+        
+        // React 16+ hack to set value
+        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+        nativeInputValueSetter.call(textarea, \`${message.replace(/`/g, "\\`")}\`);
+        
+        const event = new Event('input', { bubbles: true});
+        textarea.dispatchEvent(event);
+        
+        if (sendBtn) {
+          sendBtn.click();
+          return true;
+        }
+        return false;
+      })();
+    `;
+    
+    try {
+      const success = await view.webContents.executeJavaScript(script);
+      return success === true;
+    } catch {
+      return false;
+    }
+  }
+
+  getStreamView(): WebContentsView | null {
+    return this.stream;
+  }
 }
+

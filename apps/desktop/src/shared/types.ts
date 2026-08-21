@@ -16,6 +16,9 @@ export interface AppState {
   channel: string;
   selectedSlot: number | null;
   accounts: AccountSlot[];
+  autoModeEnabled: boolean;
+  minInterval: number;
+  maxInterval: number;
 }
 
 /** Persisted to disk. Session cookies live in Electron's partition stores. */
@@ -23,6 +26,9 @@ export interface StoredConfig {
   channel: string;
   labels: Record<string, string>;
   slots: number[];
+  autoModeEnabled: boolean;
+  minInterval: number;
+  maxInterval: number;
 }
 
 export const partitionFor = (slot: number) => `persist:tim-account-${slot}`;

@@ -10,6 +10,8 @@ import {
 import { join } from "node:path";
 import { Store } from "./store";
 import { ViewManager } from "./views";
+import { ClaudeManager } from "./claude";
+import { BotManager } from "./bot";
 import {
   LAYOUT,
   MAX_SLOTS,
@@ -30,6 +32,8 @@ let window: BaseWindow | null = null;
 let chrome: WebContentsView | null = null;
 let views: ViewManager | null = null;
 let store: Store;
+let claudeManager: ClaudeManager | null = null;
+let botManager: BotManager | null = null;
 let selectedSlot: number | null = null;
 
 async function loginNameFor(slot: number): Promise<string | null> {
@@ -63,7 +67,14 @@ async function buildState(): Promise<AppState> {
     });
   }
 
-  return { channel: store.channel, selectedSlot, accounts };
+  return { 
+    channel: store.channel, 
+    selectedSlot, 
+    accounts,
+    autoModeEnabled: store.autoModeEnabled,
+    minInterval: store.minInterval,
+    maxInterval: store.maxInterval
+  };
 }
 
 async function pushState(): Promise<void> {
@@ -132,6 +143,8 @@ function createWindow(): void {
   });
 
   views = new ViewManager(window, handleShortcut);
+  claudeManager = new ClaudeManager(window);
+  botManager = new BotManager(views, store, claudeManager);
 
   const layout = () => {
     if (!window || !chrome) return;
@@ -153,10 +166,15 @@ function createWindow(): void {
   // Restack so the chrome sits above the native views' edges, then re-attach
   // the selected chat above it.
   window.on("closed", () => {
+    botManager?.stop();
     window = null;
     chrome = null;
     views = null;
+    claudeManager = null;
+    botManager = null;
   });
+  
+  botManager.refresh();
 }
 
 // --- IPC -------------------------------------------------------------------
@@ -176,6 +194,7 @@ ipcMain.handle("account:add", async () => {
   if (slot === null || !views) return null;
   views.ensureChat(slot, store.channel);
   selectSlot(slot);
+  botManager?.refresh();
   await pushState();
   return slot;
 });
@@ -185,6 +204,7 @@ ipcMain.handle("account:enable", async (_event, slot: number) => {
   if (!views || !store.addSlotAt(slot)) return false;
   views.ensureChat(slot, store.channel);
   selectSlot(slot);
+  botManager?.refresh();
   await pushState();
   return true;
 });
@@ -197,6 +217,7 @@ ipcMain.handle("account:remove", async (_event, slot: number) => {
     const next = store.slots[0];
     if (next !== undefined) selectSlot(next);
   }
+  botManager?.refresh();
   await pushState();
 });
 
@@ -245,6 +266,23 @@ ipcMain.handle("channel:set", async (_event, channel: string) => {
   store.setChannel(channel);
   views?.reloadAll(store.channel);
   await pushState();
+});
+
+ipcMain.handle("automode:set", async (_event, enabled: boolean) => {
+  store.setAutoModeEnabled(enabled);
+  botManager?.refresh();
+  await pushState();
+});
+
+ipcMain.handle("automode:intervals", async (_event, min: number, max: number) => {
+  store.setMinInterval(min);
+  store.setMaxInterval(max);
+  botManager?.refresh();
+  await pushState();
+});
+
+ipcMain.handle("claude:login", async () => {
+  await claudeManager?.login();
 });
 
 /**

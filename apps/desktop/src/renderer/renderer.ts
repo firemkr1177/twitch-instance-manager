@@ -14,6 +14,9 @@ interface AppState {
   channel: string;
   selectedSlot: number | null;
   accounts: AccountSlot[];
+  autoModeEnabled: boolean;
+  minInterval: number;
+  maxInterval: number;
 }
 
 interface Api {
@@ -28,10 +31,13 @@ interface Api {
   signOut(slot: number): Promise<void>;
   setChannel(channel: string): Promise<void>;
   setOverlay(open: boolean): Promise<void>;
+  setAutoModeEnabled(enabled: boolean): Promise<void>;
+  setAutoModeIntervals(min: number, max: number): Promise<void>;
+  loginClaude(): Promise<void>;
   onState(handler: (state: AppState) => void): void;
 }
 
-const api = (window as unknown as { api: Api }).api;
+const api = (window as unknown as { electronApi: Api }).electronApi;
 
 const chips = document.getElementById("chips") as HTMLDivElement;
 const active = document.getElementById("active") as HTMLDivElement;
@@ -46,6 +52,14 @@ const streamerInput = document.getElementById("streamer-input") as HTMLInputElem
 const settingsError = document.getElementById("settings-error") as HTMLParagraphElement;
 const settingsSave = document.getElementById("settings-save") as HTMLButtonElement;
 const settingsCancel = document.getElementById("settings-cancel") as HTMLButtonElement;
+
+const autoModeToggle = document.getElementById("auto-mode-checkbox") as HTMLInputElement;
+const autoModeGear = document.getElementById("auto-mode-gear") as HTMLButtonElement;
+const autoModeSettingsPopover = document.getElementById("auto-mode-settings-popover") as HTMLDivElement;
+const minInterval = document.getElementById("min-interval") as HTMLInputElement;
+const maxInterval = document.getElementById("max-interval") as HTMLInputElement;
+const claudeLoginBtn = document.getElementById("claude-login") as HTMLButtonElement;
+const autoSettingsSaveBtn = document.getElementById("auto-settings-save") as HTMLButtonElement;
 
 let current: AppState | null = null;
 
@@ -165,6 +179,20 @@ function render(state: AppState): void {
   channelName.textContent = state.channel || "—";
   const configured = state.accounts.filter((a) => a.configured).length;
   count.textContent = `${configured} of ${state.accounts.length} accounts`;
+  
+  if (autoModeToggle.checked !== state.autoModeEnabled) {
+    autoModeToggle.checked = state.autoModeEnabled;
+  }
+  if (state.autoModeEnabled) {
+    autoModeGear.classList.remove("hidden");
+  } else {
+    autoModeGear.classList.add("hidden");
+    if (!autoModeSettingsPopover.classList.contains("hidden")) {
+      autoModeSettingsPopover.classList.add("hidden");
+      void api.setOverlay(false);
+    }
+  }
+  
   renderActive(state);
   renderChips(state);
 }
@@ -203,6 +231,45 @@ function saveSettings(): void {
   void api.setChannel(value);
   hideSettings();
 }
+
+autoModeToggle.addEventListener("change", (e) => {
+  const enabled = (e.target as HTMLInputElement).checked;
+  void api.setAutoModeEnabled(enabled);
+  if (enabled) {
+    autoModeGear.classList.remove("hidden");
+  } else {
+    autoModeGear.classList.add("hidden");
+    if (!autoModeSettingsPopover.classList.contains("hidden")) {
+      autoModeSettingsPopover.classList.add("hidden");
+      void api.setOverlay(false);
+    }
+  }
+});
+
+autoModeGear.addEventListener("click", () => {
+  autoModeSettingsPopover.classList.toggle("hidden");
+  if (!autoModeSettingsPopover.classList.contains("hidden")) {
+    minInterval.value = current?.minInterval?.toString() ?? "10";
+    maxInterval.value = current?.maxInterval?.toString() ?? "30";
+    void api.setOverlay(true);
+  } else {
+    void api.setOverlay(false);
+  }
+});
+
+autoSettingsSaveBtn.addEventListener("click", () => {
+  const min = parseInt(minInterval.value, 10);
+  const max = parseInt(maxInterval.value, 10);
+  if (!isNaN(min) && !isNaN(max) && min > 0 && max >= min) {
+    void api.setAutoModeIntervals(min, max);
+  }
+  autoModeSettingsPopover.classList.add("hidden");
+  void api.setOverlay(false);
+});
+
+claudeLoginBtn.addEventListener("click", () => {
+  void api.loginClaude();
+});
 
 openSettings.addEventListener("click", showSettings);
 settingsCancel.addEventListener("click", hideSettings);
