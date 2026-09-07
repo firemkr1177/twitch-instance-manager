@@ -25,10 +25,14 @@
           <label for="auto-mode-checkbox">Auto Mode</label>
           <input type="checkbox" id="auto-mode-checkbox">
           <button id="auto-mode-gear" class="gear-btn hidden" title="Auto Mode Settings">&#9881;</button>
+          <!-- Auto mode can be on and still posting nothing; without this the
+               only way to find out is to open the settings panel. -->
+          <span id="auto-warn" class="auto-warn hidden" title="">!</span>
         </div>
         <div id="auto-mode-settings-popover" class="popover hidden">
           <h3>Auto Mode Settings</h3>
-          <p class="help" style="margin-bottom: 12px; font-size: 11px;">These apply when Auto Mode is turned on.</p>
+          <p class="popover-help">These apply when Auto Mode is turned on.</p>
+
           <div class="input-row">
             <label class="field">
               <span class="label">Min (s)</span>
@@ -39,9 +43,166 @@
               <input type="number" id="max-interval" min="1" step="1" />
             </label>
           </div>
-          <div style="margin-top: 15px;">
-            <button id="claude-login" type="button" class="secondary">Log in to Claude</button>
+
+          <label class="check">
+            <input id="per-account-intervals" type="checkbox" />
+            <span>Each account on its own timer</span>
+          </label>
+          <p class="help" id="per-account-help"></p>
+
+          <label class="field popover-field">
+            <span class="label">People in chat required</span>
+            <input type="number" id="min-chatters" min="0" max="20" step="1" />
+            <span class="help">
+              Accounts stay quiet until at least this many different people
+              (not counting your own accounts) have talked in the last five
+              minutes. 0 never waits — use it when the streamer talks out loud
+              and nobody types. <span id="chatter-live"></span>
+            </span>
+          </label>
+
+          <div class="bot-panel">
+            <div class="claude-head">
+              <span class="label">Posting</span>
+              <span id="bot-state" class="claude-state">Idle</span>
+            </div>
+            <p id="bot-hold" class="bot-hold hidden"></p>
+            <p id="bot-last" class="bot-last hidden"></p>
+            <div id="bot-feed" class="bot-feed hidden"></div>
+            <p id="bot-error" class="error hidden"></p>
           </div>
+
+          <div class="claude-panel">
+            <div class="claude-head">
+              <span class="label">Claude provider</span>
+            </div>
+            <div class="provider-toggle">
+              <button id="provider-direct" type="button" class="secondary">Direct account</button>
+              <button id="provider-bridge" type="button" class="secondary">Local bridge</button>
+            </div>
+            <p class="help" id="provider-help">
+              Direct signs this app into Claude. Local Bridge uses the Claude Code CLI
+              already signed in on this computer.
+            </p>
+          </div>
+
+          <div class="claude-panel hidden" id="bridge-panel">
+            <div class="claude-head">
+              <span class="label">Local bridge</span>
+              <span id="bridge-state" class="claude-state">Disconnected</span>
+            </div>
+            <p id="bridge-detail" class="bot-hold"></p>
+
+            <!-- Four things worth knowing at a glance. Everything else is
+                 diagnostics and lives behind the details toggle. -->
+            <dl class="usage">
+              <div><dt>Claude</dt><dd id="bridge-claude-state">—</dd></div>
+              <div><dt>Bridge</dt><dd id="bridge-conn">—</dd></div>
+              <div><dt>Reply time</dt><dd id="bridge-p50">—</dd></div>
+              <div><dt>Waiting to retry</dt><dd id="bridge-backoff">—</dd></div>
+            </dl>
+            <dl class="usage">
+              <div><dt>Messages made</dt><dd id="bridge-requests">0</dd></div>
+              <div><dt>Failed</dt><dd id="bridge-failures">0</dd></div>
+              <div><dt>Tokens used</dt><dd id="bridge-tokens">0</dd></div>
+              <div><dt>Cost so far</dt><dd id="bridge-cost">—</dd></div>
+            </dl>
+            <p id="bridge-error" class="error hidden"></p>
+
+            <div class="claude-buttons">
+              <button id="bridge-authenticate" type="button" class="secondary">Authenticate Claude</button>
+              <button id="bridge-test" type="button" class="secondary">Test connection</button>
+              <button id="bridge-details-toggle" type="button" class="secondary">Show details</button>
+            </div>
+
+            <div id="bridge-details" class="hidden">
+              <dl class="usage">
+                <div><dt>Worker</dt><dd id="bridge-worker">—</dd></div>
+                <div><dt>Queue</dt><dd id="bridge-queue">—</dd></div>
+                <div><dt>Slowest 5%</dt><dd id="bridge-p95">—</dd></div>
+                <div><dt>Startup</dt><dd id="bridge-startup">—</dd></div>
+                <div><dt>Restarts</dt><dd id="bridge-restarts">—</dd></div>
+                <div><dt>Rate limits hit</dt><dd id="bridge-ratelimits">—</dd></div>
+                <div><dt>Tokens in / out</dt><dd id="bridge-inout">—</dd></div>
+                <div><dt>Avg tokens in</dt><dd id="bridge-avg-in">—</dd></div>
+                <div><dt>Endpoint</dt><dd id="bridge-endpoint">—</dd></div>
+                <div><dt>Secret</dt><dd id="bridge-token-storage">—</dd></div>
+                <div><dt>CLI</dt><dd id="bridge-cli">—</dd></div>
+                <div><dt>Account</dt><dd id="bridge-auth">—</dd></div>
+              </dl>
+              <p class="help" id="bridge-usage-note">Token counts are reported by Claude Code.</p>
+
+              <div class="provider-toggle">
+                <button id="bridge-mode-managed" type="button" class="secondary">App-managed</button>
+                <button id="bridge-mode-manual" type="button" class="secondary">I run it myself</button>
+              </div>
+              <p class="help" id="bridge-mode-help"></p>
+
+              <div class="row" id="bridge-manual-row">
+                <label class="field">
+                  <span>Port</span>
+                  <input id="bridge-port" type="number" min="1024" max="65535" step="1" />
+                </label>
+                <label class="field">
+                  <span>Bridge token</span>
+                  <input id="bridge-token" type="password" spellcheck="false"
+                         placeholder="paste the token the bridge printed" />
+                </label>
+              </div>
+
+              <div class="row">
+                <label class="field">
+                  <span>Model</span>
+                  <input id="bridge-model" type="text" spellcheck="false" />
+                </label>
+                <label class="field">
+                  <span>Idle recycle (min)</span>
+                  <input id="bridge-idle" type="number" min="0" max="1440" step="1" />
+                </label>
+              </div>
+              <label class="check">
+                <input id="bridge-autostart" type="checkbox" />
+                <span>Start the bridge automatically</span>
+              </label>
+              <label class="check">
+                <input id="bridge-fallback" type="checkbox" />
+                <span>Fall back to Direct if the bridge fails</span>
+              </label>
+
+              <div class="claude-buttons">
+                <button id="bridge-start" type="button" class="secondary">Start bridge</button>
+                <button id="bridge-stop" type="button" class="secondary">Stop</button>
+                <button id="bridge-reconnect" type="button" class="secondary">Reconnect</button>
+                <button id="bridge-restart-worker" type="button" class="secondary">Recycle worker</button>
+                <button id="bridge-reset-usage" type="button" class="secondary">Reset usage</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="claude-panel" id="direct-panel">
+            <div class="claude-head">
+              <span class="label">Direct account</span>
+              <span id="claude-state" class="claude-state">Checking…</span>
+            </div>
+            <p id="claude-account" class="claude-account hidden"></p>
+            <p id="claude-error" class="error hidden"></p>
+
+            <dl id="claude-usage" class="usage">
+              <div><dt>Comments</dt><dd id="usage-requests">0</dd></div>
+              <div><dt>Tokens in</dt><dd id="usage-in">0</dd></div>
+              <div><dt>Tokens out</dt><dd id="usage-out">0</dd></div>
+              <div><dt>Limit</dt><dd id="usage-limit">—</dd></div>
+            </dl>
+            <p class="help">Token counts are estimates from message length.</p>
+
+            <div class="claude-buttons">
+              <button id="claude-login" type="button" class="secondary">Log in to Claude</button>
+              <button id="claude-recheck" type="button" class="secondary">Re-check</button>
+              <button id="claude-logout" type="button" class="secondary hidden">Log out</button>
+              <button id="usage-reset" type="button" class="secondary">Reset usage</button>
+            </div>
+          </div>
+
           <div class="actions" style="margin-top: 15px;">
              <button id="auto-settings-save" class="primary">Save</button>
           </div>

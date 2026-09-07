@@ -10,7 +10,19 @@
     "start": "npm --workspace apps/desktop run start",
     "build": "npm --workspace apps/desktop run build",
     "dist": "npm --workspace apps/desktop run dist",
-    "typecheck": "npm --workspace apps/desktop run typecheck"
+    "simulate": "npm --workspace apps/desktop run simulate",
+    "simulate:timing": "npm --workspace apps/desktop run simulate:timing",
+    "simulate:behaviour": "npm --workspace apps/desktop run simulate:behaviour",
+    "simulate:all": "npm --workspace apps/desktop run simulate:all",
+    "analyse:corpus": "npm --workspace apps/desktop run analyse:corpus",
+    "export:blind-review": "npm --workspace apps/desktop run export:blind-review",
+    "test:corpus-overlap": "npm --workspace apps/desktop run test:corpus-overlap",
+    "typecheck": "npm --workspace apps/desktop run typecheck",
+    "test:bridge": "npm --workspace apps/desktop run test:bridge",
+    "bench:bridge": "npm --workspace apps/desktop run bench:bridge",
+    "test:bridge:resilience": "npm --workspace apps/desktop run test:bridge:resilience",
+    "test:send": "npm --workspace apps/desktop run test:send",
+    "test": "npm --workspace apps/desktop run test"
   },
   "engines": {
     "node": ">=20"

@@ -12,7 +12,19 @@
     "dev": "npm run build && electron .",
     "start": "electron .",
     "dist": "npm run build && electron-builder --win --publish never",
-    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
+    "simulate": "node scripts/simulate.cjs",
+    "simulate:behaviour": "node scripts/simulate-behaviour.cjs",
+    "simulate:all": "node scripts/simulate.cjs && node scripts/simulate-timing.cjs && node scripts/simulate-behaviour.cjs && node scripts/test-corpus-overlap.cjs --self-test",
+    "analyse:corpus": "node scripts/analyse-corpus.cjs",
+    "export:blind-review": "node scripts/export-blind-review.cjs",
+    "test:corpus-overlap": "node scripts/test-corpus-overlap.cjs",
+    "test:bridge": "node scripts/test-bridge.cjs",
+    "bench:bridge": "node scripts/bench-bridge.cjs",
+    "test:bridge:resilience": "node scripts/test-bridge-resilience.cjs",
+    "simulate:timing": "node scripts/simulate-timing.cjs",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "test:send": "npm run build:ts && electron scripts/test-send.cjs",
+    "test": "npm run typecheck && npm run simulate:all && npm run test:send"
   },
   "build": {
     "appId": "com.firemkr.twitch-instance-manager",
@@ -27,11 +39,31 @@
       "dist/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "../../knowledge",
+        "to": "knowledge",
+        "filter": [
+          "**/*.md",
+          "profiles/**/*.json",
+          "!corpus/**"
+        ]
+      },
+      {
+        "from": "bridge",
+        "to": "bridge",
+        "filter": [
+          "**/*.mjs"
+        ]
+      }
+    ],
     "win": {
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },

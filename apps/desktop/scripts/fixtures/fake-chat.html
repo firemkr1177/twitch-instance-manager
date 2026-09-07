@@ -1,0 +1,135 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>fake chat</title>
+  </head>
+  <body>
+    <!--
+      Stands in for Twitch's chat popout for the send-path tests.
+
+      Only the parts injectMessage actually touches are here, under the same
+      selectors: the composer, the panel around it that carries Twitch's
+      notices, the send button, and the message list confirmLanded reads. The
+      composer is a plain contenteditable, which reacts to insertText, paste and
+      selectAll/delete through the same Chromium input pipeline Slate does — the
+      pipeline is what these tests are about, not Slate's internals.
+
+      Query string picks the failure being reproduced:
+        mount=<ms>   how long before the composer exists at all
+        prefill=<s>  text already sitting in the composer, as a failed send left
+        echo=<ms>    how long before a sent message appears in the message list
+        dead=1       nothing sends until window.__dead is set back to false
+        nobutton=1   no send button, so only Enter can post
+        cooldown=1   slow mode: the panel says how long is left
+    -->
+    <div class="chat-input">
+      <div id="notice"></div>
+      <div id="mount"></div>
+      <button data-a-target="chat-send-button" id="send">Chat</button>
+    </div>
+    <div id="lines"></div>
+    <script>
+      var params = new URLSearchParams(location.search);
+      var mountDelay = Number(params.get("mount") || 0);
+      var echoDelay = Number(params.get("echo") || 0);
+      var prefill = params.get("prefill") || "";
+      // A flag rather than a counter, so a test can decide exactly which send
+      // is swallowed: one send makes several submit attempts, and "the first
+      // attempt fails" is not the same scenario as "this send fails".
+      window.__dead = params.get("dead") === "1";
+
+      if (params.get("nobutton") === "1") {
+        var button = document.getElementById("send");
+        if (button) button.remove();
+      }
+      if (params.get("cooldown") === "1") {
+        document.getElementById("notice").textContent = "You can chat in 12s";
+      }
+
+      // Every submit route lands here, so "did the page take it" has one answer.
+      window.__posts = [];
+
+      // What the editor holds, placeholder excluded — Twitch's own send handler
+      // reads Slate's model, which the placeholder was never part of.
+      window.__composerText = function () {
+        var editor = document.querySelector('div[data-a-target="chat-input"]');
+        if (!editor) return null;
+        var clone = editor.cloneNode(true);
+        var junk = clone.querySelectorAll("[data-slate-placeholder]");
+        for (var i = 0; i < junk.length; i += 1) junk[i].remove();
+        return (clone.textContent || "").replace(/\s+/g, " ").trim();
+      };
+
+      function post() {
+        var editor = document.querySelector('div[data-a-target="chat-input"]');
+        if (!editor) return;
+        var value = window.__composerText();
+        if (!value) return;
+        if (window.__dead) return;
+        // Clearing the content node, not the editor: the placeholder survives a
+        // send on Twitch and has to survive one here.
+        for (var i = 0; i < editor.childNodes.length; ) {
+          var node = editor.childNodes[i];
+          if (node.nodeType === 1 && node.hasAttribute("data-slate-placeholder")) i += 1;
+          else editor.removeChild(node);
+        }
+        var fresh = document.createElement("div");
+        fresh.setAttribute("data-slate-node", "element");
+        editor.appendChild(fresh);
+        window.__posts.push(value);
+        setTimeout(function () {
+          var line = document.createElement("div");
+          line.setAttribute("data-a-target", "chat-line-message");
+          line.textContent = "tester: " + value;
+          document.getElementById("lines").appendChild(line);
+        }, echoDelay);
+      }
+
+      document.addEventListener("click", function (event) {
+        if (event.target && event.target.id === "send") post();
+      });
+
+      setTimeout(function () {
+        var editor = document.createElement("div");
+        editor.setAttribute("data-a-target", "chat-input");
+        editor.setAttribute("contenteditable", "true");
+        editor.style.minHeight = "20px";
+        editor.style.border = "1px solid #ccc";
+
+        // Slate keeps its placeholder inside the editor once there is text, so
+        // anything reading the composer has to see past it. It is marked
+        // uneditable, as Slate marks it, which is what keeps the caret out of
+        // it and the typed text in the content node next to it.
+        var placeholder = document.createElement("span");
+        placeholder.setAttribute("data-slate-placeholder", "true");
+        placeholder.setAttribute("contenteditable", "false");
+        placeholder.textContent = "Send a message";
+        editor.appendChild(placeholder);
+
+        var content = document.createElement("div");
+        content.setAttribute("data-slate-node", "element");
+        if (prefill) content.textContent = prefill;
+        editor.appendChild(content);
+        document.getElementById("mount").appendChild(editor);
+
+        // When text first reached the box. Slate will not accept input aimed at
+        // an editor the browser has not focused, so a test needs to prove the
+        // account was brought forward before this moment and not after.
+        window.__firstTextAt = null;
+        new MutationObserver(function () {
+          if (window.__firstTextAt === null && window.__composerText()) {
+            window.__firstTextAt = Date.now();
+          }
+        }).observe(editor, { childList: true, subtree: true, characterData: true });
+
+        editor.addEventListener("keydown", function (event) {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            post();
+          }
+        });
+      }, mountDelay);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "id": "gaming",
+  "label": "gameplay stream",
+  "calibrated": false,
+  "basedOn": "just-chatting-large",
+  "sources": [],
+  "match": {
+    "categories": ["*"],
+    "energy": ["quiet", "steady", "busy", "chaotic"]
+  },
+  "notes": "UNCALIBRATED. No gaming corpus yet. Runtime uses the just-chatting-large measurements as the base, conditioned only by energy. Name-shout share and cast behaviour from the reference room are NOT assumed here. Record sessions and append snapshots to calibrate.",
+  "snapshots": []
+}

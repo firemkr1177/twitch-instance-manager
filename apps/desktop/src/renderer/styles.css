@@ -469,3 +469,247 @@ button.secondary:hover {
 .actions .primary:hover {
   background: var(--grape-600);
 }
+
+/* --- Auto Mode popover ---------------------------------------------------- */
+
+.popover {
+  /* The panel now carries the Claude status block, so it can outgrow the
+     window. Cap it and scroll rather than clipping off the Save button. */
+  max-height: calc(100vh - var(--header-height) - 24px);
+  overflow-y: auto;
+}
+
+.popover-help {
+  color: var(--ink-500);
+  font-size: 11px;
+  margin-bottom: 12px;
+}
+
+.popover-field {
+  margin-top: 14px;
+}
+
+.popover-field input {
+  width: 88px;
+}
+
+#chatter-live {
+  color: var(--grape-400);
+}
+
+.claude-panel {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ink-700);
+}
+
+.claude-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.claude-state {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ink-800);
+  color: var(--ink-300);
+}
+
+.claude-state.ok {
+  background: rgba(0, 173, 92, 0.16);
+  color: #3fd48b;
+}
+
+.claude-state.bad {
+  background: rgba(255, 82, 82, 0.14);
+  color: #ff7676;
+}
+
+.claude-account {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-300);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 10px 0 6px;
+}
+
+.usage > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--ink-850);
+  border: 1px solid var(--ink-700);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+.usage dt {
+  color: var(--ink-500);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.usage dd {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.claude-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.claude-buttons button {
+  font-size: 11px;
+  padding: 5px 10px;
+}
+
+.claude-buttons button.hidden {
+  display: none;
+}
+
+.bot-panel {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ink-700);
+}
+
+.bot-hold {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #fbbf24;
+}
+
+.bot-last {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-300);
+}
+
+.bot-last b {
+  color: #efeff1;
+  font-weight: 500;
+}
+
+.auto-warn {
+  margin-left: 4px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #fbbf24;
+  color: #101018;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  cursor: default;
+  flex: none;
+}
+
+.auto-warn.hidden {
+  display: none !important;
+}
+
+.bot-feed {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bot-feed.hidden {
+  display: none !important;
+}
+
+.bot-feed div {
+  font-size: 11px;
+  color: var(--ink-300);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-feed b {
+  display: inline-block;
+  min-width: 14px;
+  color: var(--grape-400);
+  font-weight: 600;
+}
+
+/* --- Claude provider selector and local bridge --------------------------- */
+
+.provider-toggle {
+  display: flex;
+  gap: 6px;
+  margin: 6px 0 4px;
+}
+
+.provider-toggle button {
+  flex: 1;
+}
+
+/* The selected provider has to be unmistakable: picking the wrong backend and
+   not noticing is the failure mode this whole panel exists to avoid. */
+.provider-toggle button.active {
+  background: #6f47ff;
+  border-color: #6f47ff;
+  color: #fff;
+}
+
+.claude-panel .row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.claude-panel .row .field {
+  flex: 1;
+  min-width: 0;
+}
+
+.claude-panel .field > span {
+  display: block;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #8b8b9b;
+  margin-bottom: 3px;
+}
+
+.claude-panel .field input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: #c8c8d4;
+}
+
+.check input {
+  margin: 0;
+}
+
+.claude-state.warn {
+  color: #e4b656;
+}

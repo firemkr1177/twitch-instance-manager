@@ -12,6 +12,353 @@ export interface AccountSlot {
   configured: boolean;
 }
 
+/** Counters for what this app has spent on the signed-in Claude account, plus
+ *  whatever claude.ai tells us about the remaining allowance. Token counts are
+ *  estimates (chars / 4) because the web session does not report exact usage. */
+export interface ClaudeUsage {
+  /** Completions this app has requested since the counters were last reset. */
+  requests: number;
+  /** Requests that came back empty or errored. */
+  failures: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  /** Epoch ms of the last successful completion. */
+  lastUsedAt: number | null;
+  /** From claude.ai's own `message_limit` payload, when it sends one. */
+  limitState: string | null;
+  limitRemaining: number | null;
+  /** Epoch ms. While in the future, auto mode holds off on new completions. */
+  limitResetsAt: number | null;
+}
+
+export interface ClaudeStatus {
+  loggedIn: boolean;
+  /** True while a verification round-trip is in flight. */
+  checking: boolean;
+  /** Email address of the signed-in account, when claude.ai reports one. */
+  account: string | null;
+  organizationName: string | null;
+  /** Last verification or completion failure, for display. */
+  error: string | null;
+  /** Epoch ms of the last successful verification. */
+  verifiedAt: number | null;
+  usage: ClaudeUsage;
+}
+
+/**
+ * One auto-mode decision, kept so it is possible to see *why* something did or
+ * did not happen. Never shown to Twitch — this is diagnostics only.
+ */
+export interface BotDecision {
+  at: number;
+  outcome: "sent" | "silence" | "dropped" | "blocked";
+  slot: number | null;
+  reason: string;
+  intent: string | null;
+  candidate: string | null;
+  /** 0–1 similarity against recent chat, when a candidate was checked. */
+  duplicateScore: number | null;
+  /** Input tokens the generation cost, when one was made. */
+  promptTokens: number | null;
+  /** False when the tick ended before any model call — the cheap path. */
+  calledModel: boolean;
+}
+
+/** Which backend produces the chatter's messages. */
+export type ProviderKind = "direct" | "bridge";
+
+export type BridgeState = "disconnected" | "starting" | "connected" | "error";
+
+/**
+ * How the app reaches the bridge.
+ *
+ * `ipc` is a named pipe on Windows and a Unix domain socket elsewhere: no TCP
+ * port exists at all, so there is nothing to collide with and nothing that
+ * could be reached from the network even by accident. `tcp` is loopback-only,
+ * and exists for a bridge someone runs by hand in a terminal.
+ */
+export type BridgeTransport = "ipc" | "tcp";
+
+/**
+ * `managed` — the app starts the bridge and hands it a one-off secret that
+ * never touches disk. `manual` — someone runs the bridge themselves and pairs
+ * the app to it with the token the bridge printed.
+ */
+export type BridgeLaunchMode = "managed" | "manual";
+
+/** Where the bridge secret lives. Never "a file", and never plaintext. */
+export type BridgeTokenStorage =
+  /** Generated per launch, passed over the child's stdin, held only in memory. */
+  | "ephemeral"
+  /** Encrypted by the OS keystore via Electron safeStorage. */
+  | "os-keystore"
+  /** Kept in memory for this run because no keystore was available. */
+  | "session-only";
+
+export type BridgeWorkerState =
+  | "stopped"
+  | "starting"
+  | "ready"
+  | "busy"
+  | "restarting"
+  | "failed";
+
+/** The persistent Claude process behind the bridge. */
+export interface BridgeWorkerStatus {
+  state: BridgeWorkerState;
+  /** True when a request would be answered without paying a process start. */
+  warm: boolean;
+  pid: number | null;
+  uptimeMs: number | null;
+  queueDepth: number;
+  queueLimit: number;
+  /** Turns the CLI still owes an answer for. */
+  inFlight: number;
+  /** Length of the cached system prompt, so its cost is visible. */
+  systemPromptChars: number;
+}
+
+/** Why the bridge is deliberately not sending anything right now. */
+export interface BridgeBackoff {
+  active: boolean;
+  /** The failure class that caused it, e.g. `rate_limited`. */
+  code: string | null;
+  attempts: number;
+  remainingMs: number;
+  /** True only when Claude itself told us when the window reopens. */
+  authoritative: boolean;
+  message: string | null;
+}
+
+/** Measured, not estimated. Every number here came from a real request. */
+export interface BridgeMetrics {
+  jobs: number;
+  failures: number;
+  /** Per failure class, so "it failed 9 times" can be read as what happened. */
+  byCode: Record<string, number>;
+  workerStarts: number;
+  workerRestarts: number;
+  workerCrashes: number;
+  idleRecycles: number;
+  conversationResets: number;
+  queueHighWater: number;
+  rateLimitEvents: number;
+  usageExhaustedEvents: number;
+  overloadedEvents: number;
+  networkEvents: number;
+  authEvents: number;
+  startupMsP50: number | null;
+  latencyP50: number | null;
+  latencyP95: number | null;
+  queueDelayP50: number | null;
+  firstTokenP50: number | null;
+  averageInputTokens: number | null;
+  averageOutputTokens: number | null;
+  costUsd: number | null;
+}
+
+export const EMPTY_BRIDGE_METRICS: BridgeMetrics = {
+  jobs: 0,
+  failures: 0,
+  byCode: {},
+  workerStarts: 0,
+  workerRestarts: 0,
+  workerCrashes: 0,
+  idleRecycles: 0,
+  conversationResets: 0,
+  queueHighWater: 0,
+  rateLimitEvents: 0,
+  usageExhaustedEvents: 0,
+  overloadedEvents: 0,
+  networkEvents: 0,
+  authEvents: 0,
+  startupMsP50: null,
+  latencyP50: null,
+  latencyP95: null,
+  queueDelayP50: null,
+  firstTokenP50: null,
+  averageInputTokens: null,
+  averageOutputTokens: null,
+  costUsd: null,
+};
+
+/**
+ * Health of the local bridge. Every field here exists so the panel can say what
+ * is actually wrong instead of "Claude error".
+ */
+export interface BridgeStatus {
+  state: BridgeState;
+  /** A pipe or socket name, or a loopback URL. Never a routable address. */
+  endpoint: string;
+  transport: BridgeTransport;
+  launchMode: BridgeLaunchMode;
+  tokenStorage: BridgeTokenStorage;
+  /** One sentence a person can act on. */
+  detail: string;
+  /** True when this app spawned the process, and may therefore stop it. */
+  ownedByApp: boolean;
+  /** null while unknown, e.g. before the first successful health check. */
+  cliInstalled: boolean | null;
+  cliVersion: string | null;
+  /** Whether the Claude Code CLI itself is signed in. Never a credential. */
+  authenticated: boolean | null;
+  /** e.g. "oauth" or "apiKey", as reported by `claude auth status`. */
+  authMethod: string | null;
+  /** `not_authenticated` or `auth_expired` — a first login or a re-login. */
+  authCode: string | null;
+  model: string;
+  worker: BridgeWorkerStatus | null;
+  backoff: BridgeBackoff | null;
+  /** True when auto mode should stop generating rather than spend doomed calls. */
+  holding: boolean;
+  metrics: BridgeMetrics;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+  lastErrorCode: string | null;
+  lastCheckedAt: number | null;
+}
+
+/** Per-provider counters, kept apart so the two are never added together. */
+export interface ProviderUsageStats {
+  requests: number;
+  failures: number;
+  inputTokens: number;
+  outputTokens: number;
+  /** False once any request reported no counts and had to be estimated. */
+  exact: boolean;
+  averageLatencyMs: number | null;
+  costUsd: number | null;
+}
+
+export const EMPTY_PROVIDER_USAGE: ProviderUsageStats = {
+  requests: 0,
+  failures: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  exact: true,
+  averageLatencyMs: null,
+  costUsd: null,
+};
+
+/** What is known about the stream itself, for the diagnostics panel. */
+export interface StreamStatus {
+  title: string | null;
+  category: string | null;
+  live: boolean | null;
+  /** The corpus profile the surface-style plan is calibrated against. */
+  profile: string;
+  profileCalibrated: boolean;
+  /** Description of the transcript source, or null when none is attached. */
+  transcript: string | null;
+  /** Facts the streamer has established, `subject = value`. */
+  facts: string[];
+  /** Reaction phase the room is in. */
+  phase: string;
+  /** Emote codes observed rendering in this channel. */
+  emotes: number;
+  /** The aligned session file being written, or null. */
+  recording: string | null;
+}
+
+/** The realised distribution of SENT messages, against the reference. */
+export interface RealisedDistributionStatus {
+  sample: number;
+  oneWord: number;
+  leThree: number;
+  geEight: number;
+  meanWords: number;
+  medianWords: number;
+  caps: number;
+  lower: number;
+  mixed: number;
+  punctuation: number;
+  question: number;
+  stretch: number;
+  emoji: number;
+  emoteOnly: number;
+}
+
+export interface RealisedStatus {
+  window: RealisedDistributionStatus;
+  session: RealisedDistributionStatus;
+  reference: {
+    id: string;
+    calibrated: boolean;
+    measuredFrom: string;
+    metrics: {
+      length: { oneWord: number; leThree: number; geEight: number; meanWords: number; medianWords: number };
+      casing: { caps: number; lower: number; mixed: number };
+      punctuation: { any: number };
+      question: number;
+      stretch: number;
+      emoji: number;
+      emoteOnly: number;
+    };
+  } | null;
+  cost: {
+    modelCalls: number;
+    sent: number;
+    callsPerSent: number | null;
+    inputTokensPerSent: number | null;
+    outputTokensPerSent: number | null;
+    latencyP50Ms: number | null;
+    latencyP95Ms: number | null;
+    cheapSkips: number;
+    considered: number;
+    silence: number;
+    silenceRate: number | null;
+    dropped: number;
+    droppedRate: number | null;
+    stale: number;
+    staleRate: number | null;
+    duplicates: number;
+    duplicateRate: number | null;
+    semanticDuplicates: number;
+    overLength: number;
+  };
+  warnings: string[];
+  quality: string[];
+}
+
+/** What auto mode is doing, and why it is not posting when it is not. */
+export interface BotStatus {
+  running: boolean;
+  activeChatters: number;
+  /** Who is being counted, so the panel can name them. */
+  activeChatterNames: string[];
+  chatLines: number;
+  configuredSlots: number;
+  /** Slots with a live Twitch session. Only these can post. */
+  sendableSlots: number;
+  sent: number;
+  blocked: number;
+  /** Generated messages dropped for repeating one we already posted. */
+  skippedRepeats: number;
+  /** Turns where the model judged a real viewer would have said nothing. */
+  stayedQuiet: number;
+  /** Ticks that ended before any model call. These are the free ones. */
+  cheapSkips: number;
+  /** Model calls made, so cost per sent message is visible. */
+  modelCalls: number;
+  /** One line describing the loaded knowledge base, for the status panel. */
+  knowledge: string | null;
+  /** The most recent decisions, newest last. Diagnostics only. */
+  decisions: BotDecision[];
+  lastSentAt: number | null;
+  lastMessage: string | null;
+  /** The last handful of messages actually posted, newest last. */
+  recentMessages: { slot: number; text: string }[];
+  lastError: string | null;
+  /** Plain-language reason nothing is being posted, or null when it is. */
+  holdReason: string | null;
+  /** Stream grounding, or null before auto mode has started. */
+  stream: StreamStatus | null;
+  /** The last opportunity score and why. */
+  opportunity: { score: number; reasons: string[]; burst: boolean } | null;
+  /** Realised-output measurement for sent messages. */
+  realised: RealisedStatus | null;
+}
+
 export interface AppState {
   channel: string;
   selectedSlot: number | null;
@@ -19,6 +366,25 @@ export interface AppState {
   autoModeEnabled: boolean;
   minInterval: number;
   maxInterval: number;
+  /** Distinct non-bot chatters that must be talking before auto mode posts. */
+  minChatters: number;
+  /**
+   * Off: the interval is the gap between any two messages, whichever account
+   * sends them. On: it is the gap between one account's own messages, so every
+   * signed-in account talks on its own timer and the room moves N times faster.
+   */
+  perAccountIntervals: boolean;
+  claude: ClaudeStatus;
+  bot: BotStatus;
+  provider: {
+    kind: ProviderKind;
+    fallbackToDirect: boolean;
+    autoStart: boolean;
+    /** Minutes of idleness before the warm Claude process is recycled. */
+    idleMinutes: number;
+    bridge: BridgeStatus;
+    bridgeUsage: ProviderUsageStats;
+  };
 }
 
 /** Persisted to disk. Session cookies live in Electron's partition stores. */
@@ -29,10 +395,50 @@ export interface StoredConfig {
   autoModeEnabled: boolean;
   minInterval: number;
   maxInterval: number;
+  minChatters: number;
+  /** Interval per account rather than per room. See `AppState`. */
+  perAccountIntervals: boolean;
+  /** Write aligned session recordings (chat + stream metadata + our messages). */
+  recordSessions: boolean;
+  /** A file a local transcriber appends streamer speech to, or null. */
+  transcriptFile: string | null;
+  claudeUsage: ClaudeUsage;
+  claudeProvider: ProviderKind;
+  /** Only used in `manual` launch mode; managed bridges never bind a port. */
+  bridgePort: number;
+  bridgeModel: string;
+  bridgeAutoStart: boolean;
+  bridgeFallbackToDirect: boolean;
+  bridgeLaunchMode: BridgeLaunchMode;
+  /** Minutes of idleness after which the warm worker is recycled. 0 disables. */
+  bridgeIdleMinutes: number;
+  /**
+   * The token for a *manually* launched bridge, encrypted with the OS keystore
+   * via Electron safeStorage — and stored only when a keystore exists, because
+   * a bridge secret in plaintext is worse than typing it again.
+   *
+   * A managed bridge has no entry here at all: its token is generated per
+   * launch, handed to the child over stdin, and disappears with the processes.
+   * Neither is anything to do with Anthropic authentication.
+   */
+  bridgeManualTokenEncrypted: string | null;
+  bridgeUsage: ProviderUsageStats;
 }
+
+export const EMPTY_CLAUDE_USAGE: ClaudeUsage = {
+  requests: 0,
+  failures: 0,
+  estimatedInputTokens: 0,
+  estimatedOutputTokens: 0,
+  lastUsedAt: null,
+  limitState: null,
+  limitRemaining: null,
+  limitResetsAt: null,
+};
 
 export const partitionFor = (slot: number) => `persist:tim-account-${slot}`;
 export const VIEWER_PARTITION = "persist:tim-viewer";
+export const CLAUDE_PARTITION = "persist:tim-claude";
 
 /** Layout, in CSS pixels. The renderer draws the header and the switcher
  *  panel; the main process positions the native views into the gaps. */

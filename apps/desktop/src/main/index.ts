@@ -13,11 +13,25 @@ import { ViewManager } from "./views";
 import { ClaudeManager } from "./claude";
 import { BotManager } from "./bot";
 import {
+  BridgeProvider,
+  keystoreAvailable,
+  protectToken,
+  revealToken,
+} from "./providers/bridge";
+import { ProviderManager } from "./providers/manager";
+import {
+  EMPTY_BRIDGE_METRICS,
   LAYOUT,
   MAX_SLOTS,
   partitionFor,
   type AccountSlot,
   type AppState,
+  type BotStatus,
+  type BridgeLaunchMode,
+  type BridgeStatus,
+  type ClaudeStatus,
+  type ClaudeUsage,
+  type ProviderKind,
 } from "../shared/types";
 
 /** Alt+<code> switches slots. Plain digits and arrows cannot be used: the
@@ -34,6 +48,9 @@ let views: ViewManager | null = null;
 let store: Store;
 let claudeManager: ClaudeManager | null = null;
 let botManager: BotManager | null = null;
+let bridgeProvider: BridgeProvider | null = null;
+let providerManager: ProviderManager | null = null;
+let bridgePoll: NodeJS.Timeout | null = null;
 let selectedSlot: number | null = null;
 
 async function loginNameFor(slot: number): Promise<string | null> {
@@ -47,6 +64,74 @@ async function loginNameFor(slot: number): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/** A status object for before the window (and therefore the manager) exists. */
+function offlineClaudeStatus(usage: ClaudeUsage): ClaudeStatus {
+  return {
+    loggedIn: false,
+    checking: false,
+    account: null,
+    organizationName: null,
+    error: null,
+    verifiedAt: null,
+    usage,
+  };
+}
+
+function idleBotStatus(): BotStatus {
+  return {
+    running: false,
+    activeChatters: 0,
+    activeChatterNames: [],
+    chatLines: 0,
+    configuredSlots: 0,
+    sendableSlots: 0,
+    sent: 0,
+    blocked: 0,
+    skippedRepeats: 0,
+    stayedQuiet: 0,
+    cheapSkips: 0,
+    modelCalls: 0,
+    knowledge: null,
+    decisions: [],
+    lastSentAt: null,
+    lastMessage: null,
+    recentMessages: [],
+    lastError: null,
+    holdReason: null,
+    stream: null,
+    opportunity: null,
+    realised: null,
+  };
+}
+
+/** Placeholder for before the window, and therefore the provider, exists. */
+function offlineBridgeStatus(): BridgeStatus {
+  const managed = store.bridgeLaunchMode === "managed";
+  return {
+    state: "disconnected",
+    endpoint: managed ? "local pipe (not started)" : `http://127.0.0.1:${store.bridgePort}`,
+    transport: managed ? "ipc" : "tcp",
+    launchMode: store.bridgeLaunchMode,
+    tokenStorage: managed ? "ephemeral" : keystoreAvailable() ? "os-keystore" : "session-only",
+    detail: "Bridge has not been started yet.",
+    ownedByApp: false,
+    cliInstalled: null,
+    cliVersion: null,
+    authenticated: null,
+    authMethod: null,
+    authCode: null,
+    model: store.bridgeModel,
+    worker: null,
+    backoff: null,
+    holding: false,
+    metrics: { ...EMPTY_BRIDGE_METRICS },
+    lastLatencyMs: null,
+    lastError: null,
+    lastErrorCode: null,
+    lastCheckedAt: null,
+  };
 }
 
 async function buildState(): Promise<AppState> {
@@ -67,13 +152,29 @@ async function buildState(): Promise<AppState> {
     });
   }
 
-  return { 
-    channel: store.channel, 
-    selectedSlot, 
+  // Bots must not count each other towards the "people in chat" minimum, and
+  // this is the one place the logins are already resolved.
+  botManager?.setAccounts(accounts);
+
+  return {
+    channel: store.channel,
+    selectedSlot,
     accounts,
     autoModeEnabled: store.autoModeEnabled,
     minInterval: store.minInterval,
-    maxInterval: store.maxInterval
+    maxInterval: store.maxInterval,
+    minChatters: store.minChatters,
+    perAccountIntervals: store.perAccountIntervals,
+    claude: claudeManager?.getStatus() ?? offlineClaudeStatus(store.claudeUsage),
+    bot: botManager?.getStatus() ?? idleBotStatus(),
+    provider: {
+      kind: store.claudeProvider,
+      fallbackToDirect: store.bridgeFallbackToDirect,
+      autoStart: store.bridgeAutoStart,
+      idleMinutes: store.bridgeIdleMinutes,
+      bridge: bridgeProvider?.getStatus() ?? offlineBridgeStatus(),
+      bridgeUsage: providerManager?.getBridgeUsage() ?? store.bridgeUsage,
+    },
   };
 }
 
@@ -142,9 +243,82 @@ function createWindow(): void {
     if (handleShortcut(input.code)) event.preventDefault();
   });
 
-  views = new ViewManager(window, handleShortcut);
-  claudeManager = new ClaudeManager(window);
-  botManager = new BotManager(views, store, claudeManager);
+  // Auto mode brings the posting account's chat to the front; the highlighted
+  // slot has to follow it, or the banner names one account while another is
+  // typing.
+  views = new ViewManager(
+    window,
+    handleShortcut,
+    (slot) => {
+      selectedSlot = slot;
+      void pushState();
+    },
+    () => chrome?.webContents.isFocused() ?? false,
+  );
+  claudeManager = new ClaudeManager(
+    window,
+    () => void pushState(),
+    (usage) => store.setClaudeUsage(usage),
+  );
+  claudeManager.seedUsage(store.claudeUsage);
+
+  bridgeProvider = new BridgeProvider(
+    store.bridgePort,
+    store.bridgeModel,
+    {
+      launchMode: store.bridgeLaunchMode,
+      idleMinutes: store.bridgeIdleMinutes,
+      // Only a manual bridge has a stored token at all: a managed one mints a
+      // fresh secret per launch and never writes it anywhere.
+      manualToken:
+        store.bridgeLaunchMode === "manual"
+          ? revealToken(store.bridgeManualTokenEncrypted)
+          : null,
+    },
+    () => void pushState(),
+  );
+  providerManager = new ProviderManager(
+    claudeManager,
+    bridgeProvider,
+    store,
+    () => void pushState(),
+  );
+
+  // The bot depends on `generateComment` and `isRateLimited` only, so the
+  // provider manager substitutes for the direct client without the chatter
+  // pipeline knowing there is more than one backend.
+  botManager = new BotManager(views, store, providerManager, () => void pushState());
+
+  // Bring the bridge up on launch only when it is the selected provider.
+  if (store.claudeProvider === "bridge" && store.bridgeAutoStart) {
+    void bridgeProvider.start();
+  }
+
+  // While the bridge is holding, auto mode deliberately sends nothing — so
+  // nothing would arrive to notice that the hold expired, the worker restarted
+  // or the sign-in came back. This poll is what keeps the panel and the
+  // scheduler honest between requests.
+  bridgePoll = setInterval(() => {
+    if (store.claudeProvider !== "bridge" || !bridgeProvider) return;
+    const current = bridgeProvider.getStatus();
+
+    // A bridge the app owns should come back by itself. The worker restarts
+    // itself when the CLI dies; this is the layer above, for when the bridge
+    // process is the thing that died.
+    if (current.state === "disconnected" && current.launchMode === "managed") {
+      if (store.bridgeAutoStart) void bridgeProvider.start();
+      return;
+    }
+
+    void bridgeProvider
+      .check()
+      .then(() => providerManager?.refreshBridgeMetrics())
+      .catch(() => undefined);
+  }, 15_000);
+
+  // Report on startup whether the saved Claude session is still good, instead
+  // of waiting for the first completion to find out.
+  void claudeManager.verify();
 
   const layout = () => {
     if (!window || !chrome) return;
@@ -167,11 +341,17 @@ function createWindow(): void {
   // the selected chat above it.
   window.on("closed", () => {
     botManager?.stop();
+    if (bridgePoll) clearInterval(bridgePoll);
+    bridgePoll = null;
+    providerManager?.destroy();
+    claudeManager?.destroy();
     window = null;
     chrome = null;
     views = null;
     claudeManager = null;
     botManager = null;
+    bridgeProvider = null;
+    providerManager = null;
   });
   
   botManager.refresh();
@@ -281,9 +461,190 @@ ipcMain.handle("automode:intervals", async (_event, min: number, max: number) =>
   await pushState();
 });
 
-ipcMain.handle("claude:login", async () => {
-  await claudeManager?.login();
+ipcMain.handle("automode:minchatters", async (_event, value: number) => {
+  store.setMinChatters(value);
+  botManager?.refresh();
+  await pushState();
 });
+
+/** Whether the interval is per account or per room. Reschedules either way. */
+ipcMain.handle("automode:peraccount", async (_event, enabled: boolean) => {
+  store.setPerAccountIntervals(enabled === true);
+  botManager?.rescheduleForMode();
+  await pushState();
+});
+
+ipcMain.handle("claude:login", async () => {
+  const status = await claudeManager?.login();
+  await pushState();
+  return status ?? null;
+});
+
+ipcMain.handle("claude:verify", async () => {
+  const status = await claudeManager?.verify();
+  await pushState();
+  return status ?? null;
+});
+
+ipcMain.handle("claude:logout", async () => {
+  const status = await claudeManager?.logout();
+  await pushState();
+  return status ?? null;
+});
+
+ipcMain.handle("claude:resetusage", async () => {
+  claudeManager?.resetUsage();
+  await pushState();
+});
+
+// --- provider / bridge -----------------------------------------------------
+
+ipcMain.handle("provider:set", async (_event, kind: ProviderKind) => {
+  await providerManager?.setKind(kind === "bridge" ? "bridge" : "direct");
+  await pushState();
+});
+
+ipcMain.handle("provider:fallback", async (_event, enabled: boolean) => {
+  store.setBridgeFallbackToDirect(enabled === true);
+  await pushState();
+});
+
+ipcMain.handle("provider:autostart", async (_event, enabled: boolean) => {
+  store.setBridgeAutoStart(enabled === true);
+  await pushState();
+});
+
+ipcMain.handle(
+  "bridge:config",
+  async (_event, port: number, model: string, idleMinutes: number) => {
+    store.setBridgePort(port);
+    store.setBridgeModel(model);
+    store.setBridgeIdleMinutes(idleMinutes);
+    bridgeProvider?.setPort(store.bridgePort);
+    bridgeProvider?.setModel(store.bridgeModel);
+    bridgeProvider?.setIdleMinutes(store.bridgeIdleMinutes);
+    await pushState();
+  },
+);
+
+/**
+ * Managed means the app owns the bridge and its secret; manual means someone
+ * runs it themselves and pairs the app with the token it printed.
+ */
+ipcMain.handle("bridge:launchmode", async (_event, mode: BridgeLaunchMode) => {
+  const next: BridgeLaunchMode = mode === "manual" ? "manual" : "managed";
+  store.setBridgeLaunchMode(next);
+  if (next === "managed") {
+    // Switching away from manual leaves nothing behind to protect.
+    store.setBridgeManualTokenEncrypted(null);
+  }
+  await bridgeProvider?.setLaunchMode(
+    next,
+    next === "manual" ? revealToken(store.bridgeManualTokenEncrypted) : null,
+  );
+  await pushState();
+  return bridgeProvider?.getStatus() ?? null;
+});
+
+/**
+ * Pairs with a manually launched bridge.
+ *
+ * Stored only if the OS can encrypt it. With no keystore — a Linux box with no
+ * Secret Service, typically — the token is kept for this run only and has to be
+ * pasted again next time, which is the honest trade: a bridge secret sitting in
+ * a plaintext config file is worse than re-pairing.
+ */
+ipcMain.handle("bridge:pair", async (_event, token: string) => {
+  if (!bridgeProvider) return null;
+  const outcome = bridgeProvider.setManualToken(token);
+  store.setBridgeManualTokenEncrypted(outcome.stored ? protectToken(token) : null);
+  const status = await bridgeProvider.check();
+  await pushState();
+  return { ...outcome, status };
+});
+
+ipcMain.handle("bridge:start", async () => {
+  const status = await bridgeProvider?.start();
+  await pushState();
+  return status ?? null;
+});
+
+ipcMain.handle("bridge:stop", async () => {
+  const status = await bridgeProvider?.stop();
+  await pushState();
+  return status ?? null;
+});
+
+ipcMain.handle("bridge:restart", async () => {
+  const status = await bridgeProvider?.restart();
+  await pushState();
+  return status ?? null;
+});
+
+/** Health check only — never sends a prompt, never spends allowance. */
+ipcMain.handle("bridge:check", async () => {
+  const status = await bridgeProvider?.check();
+  await providerManager?.refreshBridgeMetrics();
+  await pushState();
+  return status ?? null;
+});
+
+/** Recycles the warm Claude process without restarting the bridge itself. */
+ipcMain.handle("bridge:restartworker", async () => {
+  const status = await bridgeProvider?.restartWorker();
+  await pushState();
+  return status ?? null;
+});
+
+/**
+ * Starts Claude Code's own sign-in.
+ *
+ * The app never sees a credential: the bridge opens a terminal running
+ * `claude auth login`, the user completes the normal flow there, and both
+ * processes learn the outcome by asking `claude auth status` again.
+ */
+ipcMain.handle("bridge:authenticate", async () => {
+  const outcome = await bridgeProvider?.authenticate();
+  await pushState();
+  return outcome ?? null;
+});
+
+ipcMain.handle("bridge:recheckauth", async () => {
+  const status = await bridgeProvider?.recheckAuth();
+  await pushState();
+  return status ?? null;
+});
+
+ipcMain.handle("bridge:metrics", async () => {
+  await providerManager?.refreshBridgeMetrics();
+  await pushState();
+  return bridgeProvider?.getStatus().metrics ?? null;
+});
+
+/** End-to-end probe: one tiny real generation, so failures surface honestly. */
+ipcMain.handle("bridge:test", async () => {
+  if (!bridgeProvider) return null;
+  const result = await bridgeProvider.generate({
+    requestId: "ui-test",
+    prompt: "Reply with the single word: ok",
+  });
+  await pushState();
+  return {
+    ok: result.ok,
+    text: result.text ?? null,
+    error: result.error ?? null,
+    message: result.message ?? null,
+    latencyMs: result.latencyMs,
+  };
+});
+
+ipcMain.handle("bridge:resetusage", async () => {
+  providerManager?.resetBridgeUsage();
+  await pushState();
+});
+
+/** Live count of distinct non-bot chatters, for the auto mode settings panel. */
+ipcMain.handle("chat:activechatters", () => botManager?.activeChatters() ?? 0);
 
 /**
  * The chrome view is added before the stream and chat views, so those render

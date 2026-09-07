@@ -1,0 +1,71 @@
+{
+  "id": "just-chatting-large",
+  "label": "high-speed Just Chatting, large personality-driven room",
+  "calibrated": true,
+  "basedOn": null,
+  "sources": [
+    "kai-24h",
+    "jason-survival"
+  ],
+  "match": {
+    "categories": [
+      "Just Chatting",
+      "IRL",
+      "Special Events"
+    ],
+    "energy": [
+      "busy",
+      "chaotic"
+    ]
+  },
+  "notes": "Measured by scripts/analyse-corpus.cjs over the pooled reference corpus (DATASET_NOTES.md). Sampled windows over-represent high-activity moments; real rooms are quieter.",
+  "snapshots": [
+    {
+      "at": "2026-09-06",
+      "source": "kai-24h + jason-survival",
+      "kind": "corpus",
+      "metrics": {
+        "messages": 709,
+        "length": {
+          "oneWord": 53.6,
+          "leThree": 77,
+          "geEight": 5.4,
+          "meanWords": 2.56,
+          "medianWords": 1,
+          "histogram": {
+            "1": 380,
+            "2": 101,
+            "3": 65,
+            "4": 50,
+            "5": 38,
+            "6": 28,
+            "7": 9,
+            "8+": 38
+          }
+        },
+        "casing": {
+          "caps": 38.4,
+          "lower": 36.3,
+          "mixed": 25.2
+        },
+        "punctuation": {
+          "any": 5.4,
+          "terminalStop": 0.3,
+          "exclaim": 1.7
+        },
+        "question": 4.8,
+        "stretch": 26.4,
+        "emoji": 12.4,
+        "emoteOnly": 7.1,
+        "atDirected": 2.1,
+        "timing": {
+          "distinctSeconds": 89,
+          "messagesPerActiveSecond": 7.97,
+          "peakPerSecond": 30,
+          "gapMedianS": 0,
+          "gapP90S": 1
+        }
+      }
+    }
+  ]
+}
