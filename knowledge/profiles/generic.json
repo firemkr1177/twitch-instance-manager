@@ -1,0 +1,39 @@
+{
+  "id": "generic",
+  "label": "conservative prior for an unmeasured channel",
+  "calibrated": false,
+  "basedOn": null,
+  "sources": [],
+  "match": {
+    "channels": [],
+    "categories": ["*"],
+    "energy": ["quiet", "steady", "busy", "chaotic"]
+  },
+  "notes": "NOT A MEASUREMENT. A deliberately conservative prior used when no profile matches the current channel: shorter and quieter than the reference corpus, fewer caps, fewer stretches, fewer emoji. It exists so that an unmeasured channel is not driven by KaiCenat's numbers. Record sessions from the channel and write a channel profile (match.channels) to replace it.",
+  "snapshots": [
+    {
+      "at": "2026-09-09",
+      "source": "prior",
+      "kind": "prior",
+      "metrics": {
+        "messages": 0,
+        "length": {
+          "oneWord": 40,
+          "leThree": 70,
+          "geEight": 6,
+          "meanWords": 2.9,
+          "medianWords": 2,
+          "histogram": { "1": 40, "2": 18, "3": 12, "4": 9, "5": 7, "6": 5, "7": 3, "8+": 6 }
+        },
+        "casing": { "caps": 18, "lower": 60, "mixed": 22 },
+        "punctuation": { "any": 8, "terminalStop": 1, "exclaim": 2 },
+        "question": 6,
+        "stretch": 12,
+        "emoji": 8,
+        "emoteOnly": 4,
+        "atDirected": 3,
+        "timing": null
+      }
+    }
+  ]
+}

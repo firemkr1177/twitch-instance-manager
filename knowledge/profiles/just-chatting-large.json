@@ -8,6 +8,10 @@
     "jason-survival"
   ],
   "match": {
+    "channels": [
+      "kaicenat",
+      "jasontheween"
+    ],
     "categories": [
       "Just Chatting",
       "IRL",

@@ -5,8 +5,16 @@
   "basedOn": "just-chatting-large",
   "sources": [],
   "match": {
-    "categories": ["Just Chatting", "IRL", "Special Events"],
-    "energy": ["quiet", "steady"]
+    "channels": [],
+    "categories": [
+      "Just Chatting",
+      "IRL",
+      "Special Events"
+    ],
+    "energy": [
+      "quiet",
+      "steady"
+    ]
   },
   "notes": "UNCALIBRATED. No matched dataset yet. Runtime uses the just-chatting-large measurements as the base and applies only the documented energy conditioning (SEMANTIC_CHAT.md 1.8 and 2.8: a small room talks more and longer). Record sessions from the target channel and append snapshots here to calibrate.",
   "snapshots": []

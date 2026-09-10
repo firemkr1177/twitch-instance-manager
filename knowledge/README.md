@@ -9,6 +9,8 @@ edited by hand, and extended as more scraped chat arrives.
 
 | File | Responsibility |
 |---|---|
+| `RUNTIME_CORE.md` | **The standing system prompt, sent verbatim.** Curated by hand from the rich files below: only what the model needs while writing a line. Edit it as prompt text. |
+| `communities/<login>.md` | Channel-scoped notes, sent verbatim after the core when the app is pointed at that channel. `communities/default.md` is the conservative fallback; `communities/kaicenat.md` describes the reference community. |
 | `SEMANTIC_CHAT.md` | How to read a situation before writing anything. The internal reasoning pipeline, emotional/ironic modes, silence, momentum, anti-overreaction. Universal. |
 | `PHRASE_FAMILIES.md` | Intent families (disbelief, mockery, hype, …) with intensity ladders. What each rung *means*, not phrases to copy. Universal. |
 | `SLANG_KNOWLEDGE.md` | Term-by-term semantics: meaning, tone, when it fits, when it sounds forced, near-neighbours that are **not** synonyms. Mostly universal, dataset-grounded. |
@@ -57,27 +59,20 @@ First match wins:
 **Edits are picked up live.** Modification times are checked before each message; save
 a file and the next message uses it. No restart, no rebuild.
 
-### The compiler
+### What is sent
 
-The markdown is the source of truth, but not every paragraph belongs in every
-inference. `knowledge.ts` compiles it: a small set of sections is selected by
-heading number and reduced to lead sentences (`compact`, the default, ~11 KB and
-~2.9k tokens in the cached system block), and `SLANG_KNOWLEDGE.md` is parsed into
-an index from which at most three entries are retrieved per message for the
-situation at hand. `CHAT_ENGINE.md` §2 has the details.
+`RUNTIME_CORE.md` and one community file, verbatim, as the system prompt. Nothing
+else in this directory reaches the model except at most three lexicon entries
+retrieved per batch from `SLANG_KNOWLEDGE.md` and the excluded list from
+`VOCABULARY.md`, which is enforced locally after generation.
 
-| Profile | Sections | Cost |
-|---|---|---|
-| `compact` (default) | slang appropriateness, silence, anti-robot list, position in the room, family selection, casing/punctuation/grammar/shapes/crowd from `VARIATION`, community character/axes/conduct, vocabulary tiers — all compressed | ~11 KB, ~2.9k tokens |
-| `core` | the older whole-section brief | ~36 KB, ~8.9k tokens |
-| `full` | all of `SEMANTIC_CHAT`, `PHRASE_FAMILIES`, `VARIATION`, `COMMUNITY_STYLE` | ~57 KB, ~14k tokens |
-
-Set with `KNOWLEDGE_PROFILE=core` or `full`. Section lists live in `PROFILES` in
-`knowledge.ts`, keyed by `## N.` / `### N.M` heading number, so renumbering a
-heading changes what gets sent — renumber deliberately.
-
-`CHAT_EXAMPLES.md`, `DATASET_NOTES.md` and everything under `corpus/` are never
-sent. Their content is what shaped the sections that are.
+There is no compiler any more. The old one kept the first sentence of every
+paragraph, which turned "in a large chat silence is the most common correct
+output … a small chat is the opposite" into its first half. The rich files
+(`SEMANTIC_CHAT.md`, `VARIATION.md`, `PHRASE_FAMILIES.md`, `COMMUNITY_STYLE.md`)
+are source material for a person distilling the runtime core, and they should
+be edited when the reasoning changes; the core should be edited when the
+model's behaviour should change.
 
 ### Profiles and sessions
 

@@ -97,6 +97,9 @@ export class BridgeProvider implements ClaudeProvider {
    */
   private backoffUntil: number | null = null;
 
+  private effort: string | null;
+  private leanSystemPrompt: boolean;
+
   constructor(
     private port: number,
     private model: string,
@@ -106,11 +109,17 @@ export class BridgeProvider implements ClaudeProvider {
       idleMinutes: number;
       /** Decrypted token for a manual bridge, when one was stored. */
       manualToken: string | null;
+      /** Claude Code `--effort` for the chatter worker; null keeps the CLI default. */
+      effort?: string | null;
+      /** Drop Claude Code's dynamic coding-agent system sections. */
+      leanSystemPrompt?: boolean;
     },
     private readonly onChange: () => void,
   ) {
     this.launchMode = options.launchMode;
     this.idleMinutes = options.idleMinutes;
+    this.effort = options.effort ?? null;
+    this.leanSystemPrompt = options.leanSystemPrompt === true;
 
     if (this.launchMode === "managed") {
       // Never persisted, never in the environment, never in the process table.
@@ -174,6 +183,12 @@ export class BridgeProvider implements ClaudeProvider {
 
   setIdleMinutes(minutes: number): void {
     this.idleMinutes = minutes;
+  }
+
+  /** Worker launch options. Take effect on the next bridge start. */
+  setWorkerOptions(options: { effort: string | null; leanSystemPrompt: boolean }): void {
+    this.effort = options.effort;
+    this.leanSystemPrompt = options.leanSystemPrompt;
   }
 
   /**
@@ -483,18 +498,27 @@ export class BridgeProvider implements ClaudeProvider {
 
     // `process.execPath` is the Electron binary; ELECTRON_RUN_AS_NODE makes it
     // behave as plain Node, so no separate Node install is required.
+    // One worker, on purpose. The chatter keeps a persistent room conversation
+    // in the worker, and three workers would be three separate memories of the
+    // same room. Throughput comes from the candidate buffer, not from parallel
+    // conversations.
+    const args = [
+      script,
+      "--socket",
+      this.socketPath,
+      "--token-stdin",
+      "--model",
+      this.model,
+      "--idle",
+      String(Math.max(0, Math.round(this.idleMinutes * 60_000))),
+      "--workers",
+      "1",
+    ];
+    if (this.effort) args.push("--effort", this.effort);
+    if (this.leanSystemPrompt) args.push("--lean-system-prompt");
     const child = spawn(
       process.execPath,
-      [
-        script,
-        "--socket",
-        this.socketPath,
-        "--token-stdin",
-        "--model",
-        this.model,
-        "--idle",
-        String(Math.max(0, Math.round(this.idleMinutes * 60_000))),
-      ],
+      args,
       {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
         stdio: ["pipe", "pipe", "pipe"],
@@ -662,6 +686,8 @@ export class BridgeProvider implements ClaudeProvider {
         prompt: request.prompt,
         model: request.model ?? this.model,
         systemPrompt: request.systemPrompt,
+        keepConversation: request.keepConversation === true,
+        resetBefore: request.resetBefore === true,
       },
       GENERATE_TIMEOUT_MS,
     );
@@ -698,8 +724,12 @@ export class BridgeProvider implements ClaudeProvider {
         inputTokens?: number | null;
         outputTokens?: number | null;
         cacheReadTokens?: number | null;
+        cacheCreationTokens?: number | null;
         costUsd?: number | null;
       };
+      sessionId?: string | null;
+      turnsInSession?: number | null;
+      contextTokens?: number | null;
     };
 
     if (body.backoff) this.noteBackoff(body.backoff);
@@ -747,9 +777,13 @@ export class BridgeProvider implements ClaudeProvider {
         inputTokens: body.usage?.inputTokens ?? null,
         outputTokens: body.usage?.outputTokens ?? null,
         cacheReadTokens: body.usage?.cacheReadTokens ?? null,
+        cacheCreationTokens: body.usage?.cacheCreationTokens ?? null,
         costUsd: body.usage?.costUsd ?? null,
         exact: true,
       },
+      sessionId: body.sessionId ?? null,
+      turnsInSession: body.turnsInSession ?? null,
+      contextTokens: body.contextTokens ?? null,
     };
   }
 
@@ -792,7 +826,11 @@ export class BridgeProvider implements ClaudeProvider {
       queueDelayP50: percentile("queueDelayMs", "p50"),
       firstTokenP50: percentile("timeToFirstTokenMs", "p50"),
       averageInputTokens:
-        typeof worker.averageInputTokens === "number" ? worker.averageInputTokens : null,
+        typeof worker.averagePromptTokens === "number"
+          ? worker.averagePromptTokens
+          : typeof worker.averageInputTokens === "number"
+            ? worker.averageInputTokens
+            : null,
       averageOutputTokens:
         typeof worker.averageOutputTokens === "number" ? worker.averageOutputTokens : null,
       costUsd: typeof worker.costUsd === "number" ? worker.costUsd : null,

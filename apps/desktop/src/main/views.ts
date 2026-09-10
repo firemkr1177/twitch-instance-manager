@@ -126,6 +126,29 @@ export interface SendResult {
 export interface SendGate {
   ready: boolean;
   reason?: string;
+  /** Seconds of slow-mode cooldown left, when that is the reason. */
+  cooldownSeconds?: number;
+}
+
+/**
+ * One scraped chat line. `identity: "twitch"` means the id, timestamp and
+ * login came from Twitch's own message record; `"dom"` means only the display
+ * name and text could be read, and the room keys the line by those.
+ */
+export interface ChatRow {
+  identity: "twitch" | "dom";
+  id?: string;
+  /** Twitch's server timestamp, epoch ms. */
+  at?: number;
+  author: string;
+  login?: string;
+  userId?: string;
+  text: string;
+  isBroadcaster?: boolean;
+  isHistorical?: boolean;
+  deleted?: boolean;
+  replyToId?: string;
+  emotes?: string[];
 }
 
 export function streamBounds({ width, height }: Bounds): Rectangle {
@@ -252,6 +275,19 @@ export class ViewManager {
     return this.chats.get(slot);
   }
 
+  /**
+   * Reloads a slot's chat page. The only composer guaranteed to be empty is a
+   * fresh one, and after a send-integrity error nothing else is trusted.
+   */
+  resetComposer(slot: number): void {
+    const view = this.chats.get(slot);
+    if (!view || view.webContents.isDestroyed()) return;
+    const now = Date.now();
+    this.composerReloadAt.set(slot, now);
+    this.composerSeenAt.set(slot, now);
+    view.webContents.reload();
+  }
+
   /** Hand keyboard focus back to the visible chat, e.g. after closing a dialog. */
   focusSelected(): void {
     if (this.attached === null) return;
@@ -300,7 +336,7 @@ export class ViewManager {
       this.composerSeenAt.set(slot, Date.now());
       return { ready: true };
     }
-    return { ready: false, reason: last.reason };
+    return { ready: false, reason: last.reason, cooldownSeconds: last.cooldownSeconds };
   }
 
   /**
@@ -357,7 +393,7 @@ export class ViewManager {
       };
       if (result.ready) return { ready: true };
       if (typeof result.cooldown === "number") {
-        return { ready: false, reason: `slow mode — ${result.cooldown}s left` };
+        return { ready: false, reason: `slow mode — ${result.cooldown}s left`, cooldownSeconds: result.cooldown };
       }
       // A chat page that is still loading renders the login prompt too, so a
       // sign-out is only believed once waiting has stopped changing it.
@@ -383,13 +419,21 @@ export class ViewManager {
    * watches for its line to appear — holding the lock across that wait is what
    * stalled the whole fleet for seconds at a time.
    */
-  async injectMessage(slot: number, message: string): Promise<SendResult> {
+  async injectMessage(
+    slot: number,
+    message: string,
+    options: { gateWaitMs?: number } = {},
+  ): Promise<SendResult> {
     // Waiting for a page to mount its composer is a read, and it happens
     // before the lock: a slot whose chat is still loading must not hold every
     // other account up while it finishes. This is also the wait that used not
     // to exist at all — the box was asked for once, and a page one second from
     // ready was written off as an account that could not talk.
-    const ready = await this.sendGate(slot, COMPOSER_WAIT_MS);
+    //
+    // The dispatcher passes a short budget: it already knows from its own
+    // availability probes whether this slot is ready, so a long wait here
+    // would only hold the room's cadence hostage to one slow page.
+    const ready = await this.sendGate(slot, options.gateWaitMs ?? COMPOSER_WAIT_MS);
     if (!ready.ready) {
       this.maybeReloadStuckChat(slot);
       return { sent: false, reason: ready.reason ?? "chat box unavailable" };
@@ -816,22 +860,41 @@ export class ViewManager {
             let lines = document.querySelectorAll('div[data-a-target="chat-line-message"]');
             if (lines.length === 0) lines = document.querySelectorAll('.chat-line__message');
             let found = false;
+            let glued = null;
             const notices = [];
             for (let i = Math.max(0, lines.length - 30); i < lines.length; i += 1) {
-              let raw = lines[i].textContent || '';
-              // An emote renders as an image, and its alt text is the code a
-              // person would have typed, so a message that is only emotes is
-              // not mistaken for one that never arrived.
-              const pictures = lines[i].querySelectorAll('img');
-              for (let j = 0; j < pictures.length; j += 1) raw += ' ' + (pictures[j].alt || '');
+              const line = lines[i];
+              // Only the message body, walked node by node: the line's own
+              // textContent also carries the username, badges and timestamp,
+              // which would make every comparison fail. Emote images
+              // contribute their alt text, which is the code a person typed.
+              const body = line.querySelector('[data-a-target="chat-line-message-body"], .chat-line__message-body, .message');
+              let raw = '';
+              const walk = function (node) {
+                if (node.nodeType === 3) { raw += node.nodeValue || ''; return; }
+                if (node.nodeType !== 1) return;
+                if (node.tagName === 'IMG') { raw += ' ' + (node.alt || '') + ' '; return; }
+                for (let k = 0; k < node.childNodes.length; k += 1) walk(node.childNodes[k]);
+              };
+              if (body) walk(body);
+              else {
+                // No body element: the line's own text carries the author too.
+                // Strip a leading "name: " so the comparison is against the
+                // message alone, which is all the composer ever held.
+                raw = (line.textContent || '').replace(/^\\s*[A-Za-z0-9_]{1,25}:\\s+/, '');
+              }
               // The backslash is doubled on purpose: this whole script is a
               // template literal, and a single one is eaten before the page
               // ever sees it. The whitespace class used to arrive here as a
               // bare letter s, so every message containing an s was compared
               // against a mangled copy of chat, never matched, and was
               // reported as a send Twitch had quietly swallowed.
-              const text = raw.replace(/\\s+/g, ' ').toLowerCase();
-              if (text.indexOf(wanted) !== -1) { found = true; break; }
+              const text = raw.replace(/[\\u200B-\\u200D\\uFEFF]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              // Equality, not containment. A line that *contains* the message
+              // with other words glued to it is exactly the corruption this
+              // check exists to catch, and containment used to wave it through.
+              if (text === wanted) { found = true; break; }
+              if (text.indexOf(wanted) !== -1) glued = text;
             }
             // Twitch explains a refusal in its own words, sometimes in the
             // composer and sometimes as a line in chat.
@@ -843,11 +906,12 @@ export class ViewManager {
             for (let i = 0; i < status.length; i += 1) notices.push(status[i].textContent || '');
             const body = document.body ? document.body.innerText || '' : '';
             const paused = body.indexOf('Chat Paused') !== -1 || body.indexOf('chat paused') !== -1;
-            return { found: found, notice: notices.join(' | '), paused: paused };
+            return { found: found, glued: glued, notice: notices.join(' | '), paused: paused };
           })();`,
         )
-        .catch(() => ({ found: false, notice: "", paused: false }))) as {
+        .catch(() => ({ found: false, glued: null, notice: "", paused: false }))) as {
         found: boolean;
+        glued: string | null;
         notice: string;
         paused: boolean;
       };
@@ -855,6 +919,11 @@ export class ViewManager {
       // A scrolled-up pane stops rendering new lines, so absence there proves
       // nothing about what Twitch published.
       if (seen.found || seen.paused) return { ok: true };
+      // The message went out with other text attached to it. That is a real
+      // post in the channel and an integrity failure here, never a success.
+      if (seen.glued) {
+        return { ok: false, reason: `posted text differs from the candidate: "${seen.glued.slice(0, 80)}"` };
+      }
       lastNotice = normaliseComposer(seen.notice ?? "");
       const problem = lastNotice.match(
         /[^|.]*(not sent|AutoMod|being checked|follower|subscriber|verified|banned|timed out|too quickly|suspended|blocked|restricted|slow mode)[^|.]*/i,
@@ -869,13 +938,19 @@ export class ViewManager {
   }
 
   /**
-   * Reads recent chat lines with their authors. Sourced from a chat view, not
+   * Reads recent chat lines with their identity. Sourced from a chat view, not
    * the stream view: the stream view is player.twitch.tv, which has no chat
    * DOM at all, so the previous read always came back empty.
+   *
+   * Identity comes from the page's own React props, not from the DOM. The
+   * chat line element carries only a display name, but the fiber a couple of
+   * levels above it holds Twitch's message record: the message id, the
+   * server timestamp, the author's login and user id, the badge map and
+   * whether the line is scrollback. The DOM walk remains the source of the
+   * text (it is what a person sees, emote codes included) and the fallback
+   * for identity when the props cannot be reached.
    */
-  async readChat(
-    limit = 30,
-  ): Promise<{ author: string; text: string; isBroadcaster?: boolean; emotes?: string[] }[]> {
+  async readChat(limit = 30): Promise<ChatRow[]> {
     const view = this.readableChat();
     if (!view) return [];
 
@@ -888,6 +963,22 @@ export class ViewManager {
             if (found && found.textContent) return found.textContent.trim();
           }
           return '';
+        };
+        // Twitch's message record, from the React fiber above the line.
+        const record = function (element) {
+          let key = null;
+          const keys = Object.keys(element);
+          for (let i = 0; i < keys.length; i += 1) {
+            if (keys[i].indexOf('__reactFiber$') === 0) { key = keys[i]; break; }
+          }
+          if (!key) return null;
+          let fiber = element[key];
+          for (let depth = 0; fiber && depth < 12; depth += 1) {
+            const props = fiber.memoizedProps;
+            if (props && props.message && typeof props.message.id === 'string') return props.message;
+            fiber = fiber.return;
+          }
+          return null;
         };
 
         let lines = document.querySelectorAll('div[data-a-target="chat-line-message"]');
@@ -954,23 +1045,39 @@ export class ViewManager {
             if (alt.indexOf('broadcaster') !== -1) isBroadcaster = true;
           }
 
-          if (author && text) {
-            const row = { author: author, text: text, isBroadcaster: isBroadcaster };
-            if (emotes.length > 0) row.emotes = emotes;
-            out.push(row);
+          if (!author || !text) continue;
+          const row = { author: author, text: text, isBroadcaster: isBroadcaster, identity: 'dom' };
+          if (emotes.length > 0) row.emotes = emotes;
+
+          const message = record(line);
+          if (message) {
+            row.identity = 'twitch';
+            row.id = message.id;
+            if (typeof message.timestamp === 'number') row.at = message.timestamp;
+            const user = message.user || null;
+            if (user) {
+              if (typeof user.userLogin === 'string') row.login = user.userLogin;
+              if (typeof user.userID === 'string') row.userId = user.userID;
+              if (typeof user.userDisplayName === 'string' && user.userDisplayName) row.author = user.userDisplayName;
+            }
+            const badgeMap = message.badges || null;
+            if (badgeMap && typeof badgeMap === 'object' && Object.prototype.hasOwnProperty.call(badgeMap, 'broadcaster')) {
+              row.isBroadcaster = true;
+            }
+            if (message.isHistorical === true) row.isHistorical = true;
+            if (message.deleted === true) row.deleted = true;
+            const reply = message.reply || null;
+            if (reply && typeof reply.parentMsgId === 'string') row.replyToId = reply.parentMsgId;
+            else if (reply && typeof reply.parentMessageId === 'string') row.replyToId = reply.parentMessageId;
           }
+          out.push(row);
         }
         return out;
       })();
     `;
 
     try {
-      const rows = (await view.webContents.executeJavaScript(script)) as {
-        author: string;
-        text: string;
-        isBroadcaster?: boolean;
-        emotes?: string[];
-      }[];
+      const rows = (await view.webContents.executeJavaScript(script)) as ChatRow[];
       return Array.isArray(rows) ? rows : [];
     } catch {
       return [];

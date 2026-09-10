@@ -40,10 +40,81 @@ interface BotStatus {
   sendableSlots: number;
   sent: number;
   blocked: number;
-  skippedRepeats: number;
-  stayedQuiet: number;
-  cheapSkips: number;
+  dropped: number;
+  integrityErrors: number;
   modelCalls: number;
+  generation: {
+    calls: number;
+    failures: number;
+    candidatesGenerated: number;
+    candidatesValid: number;
+    candidatesSent: number;
+    candidatesInvalidated: number;
+    invalidatedBy: Record<string, number>;
+    queueDepth: number;
+    queueValid: number;
+    refillDepth: number;
+    refillInFlight: boolean;
+    refills: number;
+    refillsBy: Record<string, number>;
+    refillHold: string | null;
+    callsPerMinute: number | null;
+    starvation: number;
+    starvationMs: number;
+    starvationMaxMs: number;
+    starvingForMs: number | null;
+    lastBatchAt: number | null;
+    lastBatchPlans: number;
+    lastBatchCandidates: number;
+    lastLatencyMs: number | null;
+    latencyP50Ms: number | null;
+    latencyP95Ms: number | null;
+    candidateAgeAtSendMs: number | null;
+    epoch: { turns: number; contextTokens: number; resets: number; persistent: boolean };
+    tokens: { input: number; cacheWrite: number; cacheRead: number; output: number; costUsd: number | null; exact: boolean };
+    callsPerSent: number | null;
+    costPerSent: number | null;
+    tokensPerSent: number | null;
+  } | null;
+  cadence: {
+    mode: "adaptive" | "strict";
+    minMs: number;
+    maxMs: number;
+    nextSendAt: number | null;
+    sendTargetAt: number | null;
+    dispatchLeadMs: number;
+    attempts: number;
+    lastGapMs: number | null;
+    meanGapMs: number | null;
+    gapP50Ms: number | null;
+    gapP90Ms: number | null;
+    gapsInBand: number | null;
+    lastHold: string | null;
+    lastHoldKind: "config" | "platform" | "account" | "starved" | "semantic" | null;
+    holds: Record<string, number>;
+    blockedBy: Record<string, number>;
+    semanticHolds: number;
+    semanticHoldsBy: Record<string, number>;
+    strictReroutes: number;
+  } | null;
+  room: {
+    energy: string;
+    phase: string;
+    note: string;
+    action: string | null;
+    active: boolean;
+    beatSaturated: boolean;
+    topicSaturated: boolean;
+    weDominate: boolean;
+    leadingTopic: string | null;
+    ourShare: number;
+    topics: string[];
+    updates: number;
+    linesIngested: number;
+    updatesPerMinute: number | null;
+    lastUpdateAt: number | null;
+    pollMs: number;
+  } | null;
   knowledge: string | null;
   decisions: {
     at: number;
@@ -73,7 +144,6 @@ interface BotStatus {
     emotes: number;
     recording: string | null;
   } | null;
-  opportunity: { score: number; reasons: string[]; burst: boolean } | null;
   realised: {
     window: RealisedDistribution;
     session: RealisedDistribution;
@@ -97,6 +167,7 @@ interface BotStatus {
       callsPerSent: number | null;
       inputTokensPerSent: number | null;
       outputTokensPerSent: number | null;
+      costPerSent: number | null;
       latencyP50Ms: number | null;
       latencyP95Ms: number | null;
     };
@@ -200,6 +271,8 @@ interface ProviderUsageStats {
   requests: number;
   failures: number;
   inputTokens: number;
+  cacheCreationTokens: number;
+  cacheReadTokens: number;
   outputTokens: number;
   exact: boolean;
   averageLatencyMs: number | null;
@@ -214,7 +287,7 @@ interface AppState {
   minInterval: number;
   maxInterval: number;
   minChatters: number;
-  perAccountIntervals: boolean;
+  cadenceMode: "adaptive" | "strict";
   claude: ClaudeStatus;
   bot: BotStatus;
   provider: {
@@ -250,7 +323,7 @@ interface Api {
   setAutoModeEnabled(enabled: boolean): Promise<void>;
   setAutoModeIntervals(min: number, max: number): Promise<void>;
   setMinChatters(value: number): Promise<void>;
-  setPerAccountIntervals(enabled: boolean): Promise<void>;
+  setCadenceMode(mode: "adaptive" | "strict"): Promise<void>;
   loginClaude(): Promise<ClaudeStatus | null>;
   verifyClaude(): Promise<ClaudeStatus | null>;
   logoutClaude(): Promise<ClaudeStatus | null>;
@@ -371,8 +444,12 @@ const bridgeP95El = document.getElementById("bridge-p95") as HTMLElement;
 const bridgeAvgInEl = document.getElementById("bridge-avg-in") as HTMLElement;
 const bridgeRestartsEl = document.getElementById("bridge-restarts") as HTMLElement;
 const bridgeRateLimitsEl = document.getElementById("bridge-ratelimits") as HTMLElement;
-const perAccountInput = document.getElementById("per-account-intervals") as HTMLInputElement;
-const perAccountHelp = document.getElementById("per-account-help") as HTMLParagraphElement;
+const cadenceSelect = document.getElementById("cadence-mode") as HTMLSelectElement;
+const cadenceHelp = document.getElementById("cadence-help") as HTMLParagraphElement;
+const roomRefreshHelp = document.getElementById("room-refresh-help") as HTMLParagraphElement;
+const botRoom = document.getElementById("bot-room") as HTMLParagraphElement;
+const botSend = document.getElementById("bot-send") as HTMLParagraphElement;
+const botGeneration = document.getElementById("bot-generation") as HTMLParagraphElement;
 
 /** Shown in place of the live status while a Test result is still relevant. */
 let bridgeTestNote: string | null = null;
@@ -696,13 +773,19 @@ function renderProvider(state: AppState): void {
 
   bridgeRequests.textContent = bridgeUsage.requests.toLocaleString();
   bridgeFailures.textContent = bridgeUsage.failures.toLocaleString();
-  bridgeTokens.textContent = (
-    bridgeUsage.inputTokens + bridgeUsage.outputTokens
-  ).toLocaleString();
+  // Every token the model processed, whatever it was billed as. The old
+  // figure was uncached input only, which read as "2" on a 6,000-token call.
+  const processed =
+    bridgeUsage.inputTokens + bridgeUsage.cacheCreationTokens + bridgeUsage.cacheReadTokens + bridgeUsage.outputTokens;
+  bridgeTokens.textContent = formatCount(processed);
+  bridgeTokens.title =
+    `${bridgeUsage.inputTokens.toLocaleString()} uncached input · ${bridgeUsage.cacheCreationTokens.toLocaleString()} written to cache · ` +
+    `${bridgeUsage.cacheReadTokens.toLocaleString()} read from cache · ${bridgeUsage.outputTokens.toLocaleString()} output`;
   bridgeCost.textContent =
     bridgeUsage.costUsd === null ? "—" : "$" + bridgeUsage.costUsd.toFixed(3);
   bridgeInOut.textContent =
-    bridgeUsage.inputTokens.toLocaleString() + " / " + bridgeUsage.outputTokens.toLocaleString();
+    `${formatCount(bridgeUsage.inputTokens)} new · ${formatCount(bridgeUsage.cacheCreationTokens)} cache-write · ` +
+    `${formatCount(bridgeUsage.cacheReadTokens)} cache-read / ${formatCount(bridgeUsage.outputTokens)} out`;
   // Never present a guess as a measurement.
   bridgeUsageNote.textContent = bridgeUsage.exact
     ? "Token counts are reported by Claude Code."
@@ -902,20 +985,24 @@ function renderBot(bot: BotStatus): void {
     botHold.classList.add("hidden");
   }
 
+  renderLoopState(bot);
+
   // Staying quiet is a normal outcome, not a fault, so it counts alongside the
   // rest rather than being hidden as a failure.
   const missingKnowledge = bot.knowledge !== null && bot.knowledge.startsWith("Knowledge base not");
-  if (bot.sent > 0 || bot.blocked > 0 || bot.skippedRepeats > 0 || bot.stayedQuiet > 0) {
+  const gen = bot.generation;
+  if (bot.sent > 0 || bot.blocked > 0 || bot.dropped > 0 || bot.modelCalls > 0) {
     const parts = [bot.sent + " sent"];
-    if (bot.stayedQuiet > 0) parts.push(bot.stayedQuiet + " stayed quiet");
+    if (bot.modelCalls > 0) parts.push(bot.modelCalls + " model call" + (bot.modelCalls === 1 ? "" : "s"));
+    if (gen) parts.push(gen.queueValid + " ready");
     if (bot.blocked > 0) parts.push(bot.blocked + " blocked");
-    if (bot.skippedRepeats > 0) parts.push(bot.skippedRepeats + " dropped");
+    if (bot.dropped > 0) parts.push(bot.dropped + " dropped");
+    if (bot.integrityErrors > 0) parts.push(bot.integrityErrors + " integrity");
     if (missingKnowledge) parts.push("no knowledge base");
     // The feed underneath already shows the message itself.
     botLast.textContent = parts.join(", ");
-    // Cost per sent message is the number that actually matters, and it is only
-    // meaningful next to how many ticks cost nothing at all.
-    const perMessage = bot.sent > 0 ? (bot.modelCalls / bot.sent).toFixed(1) : "—";
+    // Model calls per successful message is the number that matters.
+    const perMessage = bot.sent > 0 ? (bot.modelCalls / bot.sent).toFixed(2) : "—";
     // The realised distribution of what actually reached Twitch, next to the
     // reference it is calibrated against, plus any drift warnings. Kept in
     // the tooltip: the panel itself stays minimal.
@@ -930,7 +1017,7 @@ function renderBot(bot: BotStatus): void {
               ? `reference ${ref.id}${ref.calibrated ? "" : " (uncalibrated)"}: 1-word ${ref.metrics.length.oneWord}% · ≤3 ${ref.metrics.length.leThree}% · ≥8 ${ref.metrics.length.geEight}% · caps ${ref.metrics.casing.caps}% · lower ${ref.metrics.casing.lower}% · ? ${ref.metrics.question}% · emoji ${ref.metrics.emoji}% · punct ${ref.metrics.punctuation.any}%`
               : "",
             realised?.cost.inputTokensPerSent !== null && realised?.cost.inputTokensPerSent !== undefined
-              ? `${realised.cost.inputTokensPerSent} input tokens per sent message · latency p50 ${realised.cost.latencyP50Ms ?? "—"} ms, p95 ${realised.cost.latencyP95Ms ?? "—"} ms`
+              ? `${realised.cost.inputTokensPerSent} prompt tokens per sent message${realised.cost.costPerSent !== null ? ` · ${realised.cost.costPerSent} per sent` : ""} · latency p50 ${realised.cost.latencyP50Ms ?? "—"} ms, p95 ${realised.cost.latencyP95Ms ?? "—"} ms`
               : "",
             ...(realised?.warnings ?? []).map((line) => `warning: ${line}`),
             ...(realised?.quality ?? []).map((line) => `pattern: ${line}`),
@@ -944,12 +1031,30 @@ function renderBot(bot: BotStatus): void {
           ...(stream.facts.length > 0 ? [`established: ${stream.facts.join("; ")}`] : []),
         ]
       : [];
+    const cadence = bot.cadence;
+    const generationLines = gen
+      ? [
+          `${bot.modelCalls} model calls (${perMessage} per sent message) · ${gen.candidatesGenerated} candidates, ${gen.candidatesValid} kept, ${gen.candidatesInvalidated} invalidated · buffer ${gen.queueValid}/${gen.queueDepth}${gen.starvation > 0 ? ` · starved ${gen.starvation}×` : ""}`,
+          `tokens: ${gen.tokens.input.toLocaleString()} new · ${gen.tokens.cacheWrite.toLocaleString()} cache-write · ${gen.tokens.cacheRead.toLocaleString()} cache-read · ${gen.tokens.output.toLocaleString()} out${gen.tokens.costUsd !== null ? ` · ${gen.tokens.costUsd.toFixed(3)}` : ""}${gen.tokensPerSent !== null ? ` · ${gen.tokensPerSent} per sent` : ""}`,
+          `model session: ${gen.epoch.persistent ? `turn ${gen.epoch.turns}, ${gen.epoch.contextTokens.toLocaleString()} context tokens, ${gen.epoch.resets} resets` : "no session (snapshot every call)"} · latency p50 ${gen.latencyP50Ms ?? "—"} ms, p95 ${gen.latencyP95Ms ?? "—"} ms`,
+          Object.keys(gen.invalidatedBy).length > 0
+            ? "invalidated: " + Object.entries(gen.invalidatedBy).map(([k, v]) => `${k} ${v}`).join(", ")
+            : "",
+        ]
+      : [];
+    const cadenceLines = cadence
+      ? [
+          `cadence ${cadence.mode} ${cadence.minMs / 1000}–${cadence.maxMs / 1000}s · gaps p50 ${cadence.gapP50Ms === null ? "—" : (cadence.gapP50Ms / 1000).toFixed(1) + "s"}, p90 ${cadence.gapP90Ms === null ? "—" : (cadence.gapP90Ms / 1000).toFixed(1) + "s"}${cadence.gapsInBand === null ? "" : ` · ${Math.round(cadence.gapsInBand * 100)}% in band`} · ${cadence.attempts} attempts${cadence.lastHold ? ` · holding: ${cadence.lastHold}` : ""}`,
+          cadence.mode === "strict"
+            ? `strict: ${cadence.strictReroutes} semantic reroutes, 0 semantic holds`
+            : `adaptive: ${cadence.semanticHolds} semantic holds${Object.keys(cadence.semanticHoldsBy).length > 0 ? " — " + Object.entries(cadence.semanticHoldsBy).map(([k, v]) => `${k} ${v}`).join(", ") : ""}`,
+        ]
+      : [];
     botLast.title =
       [
         bot.knowledge ?? "",
-        `${bot.modelCalls} model calls (${perMessage} per sent message)`,
-        `${bot.cheapSkips} ticks resolved without calling the model`,
-        bot.opportunity ? `last opportunity ${bot.opportunity.score.toFixed(2)}: ${bot.opportunity.reasons.join(", ")}` : "",
+        ...generationLines,
+        ...cadenceLines,
         ...streamLines,
         ...distributionLines,
       ]
@@ -978,6 +1083,64 @@ function renderBot(bot: BotStatus): void {
   } else {
     botError.classList.add("hidden");
   }
+}
+
+/**
+ * Room, send and generation, as three separate readings.
+ *
+ * They are three loops with three clocks, and conflating them is exactly the
+ * mistake this panel used to make: a saturated beat is a fact about the room,
+ * and in strict cadence it changes the plan while the send clock keeps
+ * running. Only adaptive cadence turns it into silence, and only there is it
+ * reported as a hold.
+ */
+function renderLoopState(bot: BotStatus): void {
+  const room = bot.room;
+  const cadence = bot.cadence;
+  const gen = bot.generation;
+  if (!bot.running || !room || !cadence || !gen) {
+    botRoom.classList.add("hidden");
+    botSend.classList.add("hidden");
+    botGeneration.classList.add("hidden");
+    return;
+  }
+
+  const action = room.action ? " · " + room.action : "";
+  botRoom.textContent = `Room: ${room.note}${action}`;
+  botRoom.title = `${room.energy}, ${room.phase}${room.topics.length > 0 ? ` · on ${room.topics.slice(0, 3).join(", ")}` : ""} · ` +
+    `${room.updates} updates${room.updatesPerMinute !== null ? ` (${room.updatesPerMinute}/min)` : ""}, ${room.linesIngested} lines · refresh auto (${room.pollMs} ms floor)`;
+  botRoom.classList.remove("hidden");
+
+  // The send clock, on its own terms. A semantic hold is named as adaptive's
+  // choice; everything else names the thing actually in the way.
+  const now = Date.now();
+  let send: string;
+  if (cadence.lastHoldKind === "semantic") send = `Adaptive hold: ${cadence.lastHold}`;
+  else if (cadence.lastHoldKind === "starved") send = "Waiting for candidates";
+  else if (cadence.lastHold) send = `Hold: ${cadence.lastHold}`;
+  else if (cadence.sendTargetAt !== null) send = `Next send in ${seconds(cadence.sendTargetAt - now)}`;
+  else send = "Next send due";
+  const band = cadence.gapsInBand === null ? "" : ` · ${Math.round(cadence.gapsInBand * 100)}% in band`;
+  botSend.textContent = `Send: ${send}`;
+  botSend.title =
+    `${cadence.mode} ${cadence.minMs / 1000}–${cadence.maxMs / 1000}s · gap p50 ${cadence.gapP50Ms === null ? "—" : seconds(cadence.gapP50Ms)}, ` +
+    `p90 ${cadence.gapP90Ms === null ? "—" : seconds(cadence.gapP90Ms)}${band} · ${cadence.attempts} attempts, ${bot.sent} sent · ` +
+    `lead ${cadence.dispatchLeadMs} ms` +
+    (cadence.mode === "strict"
+      ? ` · ${cadence.strictReroutes} semantic reroutes`
+      : ` · ${cadence.semanticHolds} semantic holds`) +
+    (Object.keys(cadence.blockedBy).length > 0 ? `\nblocked: ${Object.entries(cadence.blockedBy).map(([k, v]) => `${k} ${v}`).join(", ")}` : "");
+  botSend.classList.remove("hidden");
+
+  const refill = gen.refillInFlight ? "running" : gen.refillHold ? `held (${gen.refillHold})` : "idle";
+  botGeneration.textContent = `Candidates: ${gen.queueValid} valid · Refill: ${refill}`;
+  botGeneration.title =
+    `refill at ≤${gen.refillDepth} valid · ${gen.refills} refills · ${gen.calls} model calls` +
+    `${gen.callsPerMinute !== null ? ` (${gen.callsPerMinute}/min)` : ""}` +
+    `${gen.callsPerSent !== null ? `, ${gen.callsPerSent} per sent message` : ""}\n` +
+    `starvation ${gen.starvation} episodes, ${(gen.starvationMs / 1000).toFixed(1)}s total, worst ${(gen.starvationMaxMs / 1000).toFixed(1)}s` +
+    `${gen.starvingForMs !== null ? ` · starving now for ${seconds(gen.starvingForMs)}` : ""}`;
+  botGeneration.classList.remove("hidden");
 }
 
 /** Shows whether the channel currently clears the "people in chat" bar. */
@@ -1056,8 +1219,8 @@ function openAutoSettings(): void {
   minInterval.value = current?.minInterval?.toString() ?? "10";
   maxInterval.value = current?.maxInterval?.toString() ?? "30";
   minChatters.value = current?.minChatters?.toString() ?? "1";
-  perAccountInput.checked = current?.perAccountIntervals === true;
-  renderPerAccountHelp();
+  cadenceSelect.value = current?.cadenceMode ?? "adaptive";
+  renderCadenceHelp();
   void api.setOverlay(true);
   void refreshChatterCount();
   // Re-verify on open, so a session that expired since startup shows as such.
@@ -1098,31 +1261,34 @@ autoSettingsSaveBtn.addEventListener("click", () => {
 minChatters.addEventListener("input", () => void refreshChatterCount());
 
 /**
- * Spells out what the toggle does to the room, because the two readings of
- * "every 1–5 seconds" differ by however many accounts are signed in.
+ * Spells out what the interval means in each mode. One room clock either way:
+ * the setting is the gap between any two messages, whichever account sends.
  */
-function renderPerAccountHelp(): void {
+function renderCadenceHelp(): void {
   const accounts = current?.accounts.filter((account) => account.signedIn).length ?? 0;
-  const min = current?.minInterval ?? 8;
-  const max = current?.maxInterval ?? 20;
-  // The number that matters is the room's cadence, which is the per-account
-  // interval divided by however many accounts are signed in — the reason the
-  // same setting reads completely differently with the toggle on.
-  const perRoom = accounts > 0 ? (min + max) / 2 / accounts : (min + max) / 2;
-  const cadence = perRoom < 1 ? "under a second" : `about ${perRoom.toFixed(1)}s`;
-  perAccountHelp.textContent = perAccountInput.checked
-    ? `Every signed-in account waits ${min}–${max}s between its own messages. ` +
-      `With ${accounts} signed in that is a message in chat ${cadence} apart while chat is active. ` +
-      `Twitch cuts an account off past 20 messages per 30s, so each one is held to 18 whatever this says.`
-    : `One message every ${min}–${max}s, from whichever account is due.`;
+  const min = parseInt(minInterval.value, 10) || current?.minInterval || 8;
+  const max = parseInt(maxInterval.value, 10) || current?.maxInterval || 20;
+  const perAccount = accounts > 1 ? Math.min(30, Math.max(2, min * (accounts - 1))) : Math.max(2, min);
+  cadenceHelp.textContent =
+    cadenceSelect.value === "strict"
+      ? `One message in chat every ${min}–${max}s from whichever account is free, measured between messages that landed. ` +
+        `When chat has already reacted to something, that changes what gets said, not whether anything does. ` +
+        `Only Twitch's own limits, a missing account, a provider failure or a send problem slow it down. Each account still waits about ${perAccount}s between its own messages.`
+      : `One message every ${min}–${max}s while real people are talking or something is happening. ` +
+        `A dead room, a beat chat has already reacted to, or a room your accounts already dominate stays quiet. Each account still waits about ${perAccount}s between its own messages.`;
+  // Room refresh is internal and automatic: chat events drive it, and the
+  // poll floor underneath exists only because Twitch's DOM has no event.
+  roomRefreshHelp.textContent =
+    "Room refresh: Auto — chat events update topics, facts and reaction phase as they arrive. " +
+    "This is not the message cadence above and has no setting.";
 }
 
-perAccountInput.addEventListener("change", () => {
-  renderPerAccountHelp();
-  void api.setPerAccountIntervals(perAccountInput.checked);
+cadenceSelect.addEventListener("change", () => {
+  renderCadenceHelp();
+  void api.setCadenceMode(cadenceSelect.value === "strict" ? "strict" : "adaptive");
 });
-minInterval.addEventListener("input", renderPerAccountHelp);
-maxInterval.addEventListener("input", renderPerAccountHelp);
+minInterval.addEventListener("input", renderCadenceHelp);
+maxInterval.addEventListener("input", renderCadenceHelp);
 
 bridgeDetailsToggle.addEventListener("click", () => {
   const hidden = bridgeDetails.classList.toggle("hidden");

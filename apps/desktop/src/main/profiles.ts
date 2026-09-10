@@ -61,7 +61,7 @@ export interface CorpusProfile {
   calibrated: boolean;
   basedOn: string | null;
   sources: string[];
-  match: { categories: string[]; energy: string[] };
+  match: { channels?: string[]; categories: string[]; energy: string[] };
   notes: string;
   snapshots: ProfileSnapshot[];
 }
@@ -103,6 +103,8 @@ const BUILTIN_REFERENCE: ProfileMetrics = {
 };
 
 const DEFAULT_PROFILE_ID = "just-chatting-large";
+/** The conservative prior used when nothing was measured for this channel. */
+const GENERIC_PROFILE_ID = "generic";
 
 export class ProfileLibrary {
   private profiles = new Map<string, CorpusProfile>();
@@ -162,36 +164,42 @@ export class ProfileLibrary {
         metrics: own.metrics,
       };
     }
-    if (profile.basedOn) {
-      const base = this.resolve(profile.basedOn, depth + 1);
-      return {
-        id: profile.id,
-        label: profile.label,
-        calibrated: false,
-        measuredFrom: `borrowed from ${base.id}: ${base.measuredFrom}`,
-        metrics: base.metrics,
-      };
-    }
+    // A profile with no measurement of its own no longer borrows the reference
+    // corpus: KaiCenat's numbers are not a description of an unmeasured
+    // channel. The conservative prior stands in until a session is recorded.
+    const generic = this.profiles.get(GENERIC_PROFILE_ID);
+    const prior = generic ? this.ownMetrics(generic) : null;
     return {
       id: profile.id,
       label: profile.label,
       calibrated: false,
-      measuredFrom: "no snapshot; built-in reference numbers",
-      metrics: BUILTIN_REFERENCE,
+      measuredFrom: prior ? "conservative prior (profiles/generic.json)" : "no snapshot; built-in reference numbers",
+      metrics: prior?.metrics ?? BUILTIN_REFERENCE,
     };
   }
 
   /**
    * Picks the profile for the current stream.
    *
-   * Category first, then energy. A gaming category matches the `gaming`
-   * profile's wildcard only after the Just Chatting profiles have declined, so
-   * "Just Chatting" never falls into the gaming bucket by accident.
+   * The channel decides first: a profile whose `match.channels` names this
+   * login is the only kind that is a measurement of this room. Without one,
+   * category and energy pick among *calibrated* profiles only when they were
+   * measured on this channel too; otherwise the conservative prior applies.
+   * The reference corpus never describes a channel it was not measured on.
    */
-  select(category: string | null, energy: string): ActiveProfile {
+  select(category: string | null, energy: string, channel: string | null = null): ActiveProfile {
     this.load();
+    const login = (channel ?? "").trim().toLowerCase();
+    const all = [...this.profiles.values()];
+    if (login) {
+      const own = all.filter((p) => (p.match?.channels ?? []).some((c) => c.toLowerCase() === login));
+      const byEnergyOwn = own.find((p) => (p.match?.energy ?? []).includes(energy));
+      if (byEnergyOwn) return this.resolve(byEnergyOwn.id);
+      if (own[0]) return this.resolve(own[0].id);
+      return this.resolve(GENERIC_PROFILE_ID);
+    }
     const cat = (category ?? "").trim().toLowerCase();
-    const candidates = [...this.profiles.values()];
+    const candidates = all;
     const exact = candidates.filter((p) =>
       (p.match?.categories ?? []).some((c) => c !== "*" && c.toLowerCase() === cat),
     );

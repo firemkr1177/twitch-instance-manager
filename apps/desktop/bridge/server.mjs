@@ -58,6 +58,10 @@ const MAX_WORKERS = Math.max(1, Number(arg("workers", process.env.BRIDGE_MAX_WOR
 const IDLE_RECYCLE_MS = Number(arg("idle", process.env.BRIDGE_IDLE_MS ?? String(30 * 60_000)));
 const SYSTEM_PROMPT_FILE = arg("system-prompt-file", process.env.BRIDGE_SYSTEM_PROMPT_FILE ?? null);
 const KEEP_SESSION_ENV = flag("keep-session-env") || process.env.BRIDGE_KEEP_SESSION_ENV === "1";
+/** Claude Code effort level for the worker; null leaves the CLI default. */
+const EFFORT = arg("effort", process.env.BRIDGE_EFFORT ?? null);
+/** Drop the CLI's dynamic coding-agent system sections from every request. */
+const LEAN_SYSTEM_PROMPT = flag("lean-system-prompt") || process.env.BRIDGE_LEAN_SYSTEM_PROMPT === "1";
 const NO_PARTIAL = flag("no-partial-messages");
 
 /** Bound so a long run cannot grow memory without limit. */
@@ -138,6 +142,8 @@ const worker = new WorkerPool({
   partialMessages: !NO_PARTIAL,
   keepSessionEnv: KEEP_SESSION_ENV,
   maxWorkers: MAX_WORKERS,
+  effort: EFFORT,
+  leanSystemPrompt: LEAN_SYSTEM_PROMPT,
   onLog: note,
 });
 
@@ -331,6 +337,8 @@ async function generate(payload) {
   const result = await worker.submit(payload.prompt, {
     requestId,
     timeoutMs: Number.isFinite(payload.timeoutMs) ? payload.timeoutMs : undefined,
+    keepConversation: payload.keepConversation === true,
+    resetBefore: payload.resetBefore === true,
   });
 
   if (result.ok) {
@@ -440,6 +448,9 @@ async function health() {
       transport: SOCKET ? "ipc" : "tcp",
       endpoint: SOCKET ?? `http://127.0.0.1:${PORT}`,
       model: worker.model,
+      effort: EFFORT,
+      leanSystemPrompt: LEAN_SYSTEM_PROMPT,
+      maxWorkers: MAX_WORKERS,
     },
     cli: { installed: auth.installed === true, version: version ?? workerHealth.cliVersion },
     auth: {

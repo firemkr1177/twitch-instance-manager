@@ -48,20 +48,164 @@ export interface ClaudeStatus {
 /**
  * One auto-mode decision, kept so it is possible to see *why* something did or
  * did not happen. Never shown to Twitch — this is diagnostics only.
+ *
+ *   sent         landed in Twitch chat and was verified
+ *   dropped      a candidate was rejected by a post-gate at dispatch
+ *   blocked      accepted by us, refused by Twitch or the composer
+ *   invalidated  a buffered candidate was thrown away before dispatch
+ *   integrity    our login posted something other than the candidate
+ *   hold         a dispatch slot passed with nothing sent, and why
+ *   batch        one model call: how many plans, how many candidates came back
  */
 export interface BotDecision {
   at: number;
-  outcome: "sent" | "silence" | "dropped" | "blocked";
+  outcome: "sent" | "dropped" | "blocked" | "invalidated" | "integrity" | "hold" | "batch";
   slot: number | null;
   reason: string;
   intent: string | null;
   candidate: string | null;
   /** 0–1 similarity against recent chat, when a candidate was checked. */
   duplicateScore: number | null;
-  /** Input tokens the generation cost, when one was made. */
+  /** Tokens the generation cost (input + cache write + cache read), when one was made. */
   promptTokens: number | null;
-  /** False when the tick ended before any model call — the cheap path. */
   calledModel: boolean;
+}
+
+/**
+ * How the configured interval is read. It controls the send loop and nothing
+ * else: the room loop and the generation loop have their own cadences, which
+ * are internal and never exposed as settings.
+ *
+ *   adaptive  realism first. The interval is the spacing while the room
+ *             warrants activity; a dead room, a beat the room has already
+ *             reacted to, a room our accounts already dominate, or nothing
+ *             new can leave a slot unused.
+ *   strict    cadence first. The interval is a production target whenever an
+ *             account can legitimately send. The same semantic findings that
+ *             would make adaptive go quiet instead change *what* is
+ *             generated; only Twitch's own limits, a missing account, a
+ *             provider failure or a send-integrity failure stop a send.
+ */
+export type CadenceMode = "adaptive" | "strict";
+
+/**
+ * What the room is doing, as distinct from what the send clock is doing.
+ * Reported separately so a saturated beat never reads as "auto mode stopped".
+ */
+export interface RoomDiagnostics {
+  energy: string;
+  phase: string;
+  /** One phrase for the panel, e.g. "current beat saturated". */
+  note: string;
+  /** What is being done about it, e.g. "choosing another thread". */
+  action: string | null;
+  /** Whether the room warrants activity of its own accord. */
+  active: boolean;
+  beatSaturated: boolean;
+  topicSaturated: boolean;
+  weDominate: boolean;
+  leadingTopic: string | null;
+  /** Our share of the recent window, 0-1. */
+  ourShare: number;
+  topics: string[];
+  /** Room passes that found new chat. */
+  updates: number;
+  /** Chat lines those passes carried in. */
+  linesIngested: number;
+  updatesPerMinute: number | null;
+  lastUpdateAt: number | null;
+  /** The room loop's poll floor, ms. Internal; shown under Advanced only. */
+  pollMs: number;
+}
+
+/** Exact token accounting for one provider, every kind kept apart. */
+export interface TokenTotals {
+  /** Uncached input tokens. */
+  input: number;
+  /** Input tokens written into the prompt cache. */
+  cacheWrite: number;
+  /** Input tokens served from the prompt cache. */
+  cacheRead: number;
+  output: number;
+  costUsd: number | null;
+  /** False once any request had to be estimated from message length. */
+  exact: boolean;
+}
+
+export const EMPTY_TOKENS: TokenTotals = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, costUsd: null, exact: true };
+
+/** What the batch generator has done this session. */
+export interface GenerationStatus {
+  calls: number;
+  failures: number;
+  candidatesGenerated: number;
+  /** Candidates that passed intake (vocabulary, emotes, parse) into the buffer. */
+  candidatesValid: number;
+  candidatesSent: number;
+  candidatesInvalidated: number;
+  invalidatedBy: Record<string, number>;
+  queueDepth: number;
+  queueValid: number;
+  /** Valid candidates at or below which a refill starts. */
+  refillDepth: number;
+  /** Whether a refill request is in the air right now. */
+  refillInFlight: boolean;
+  refills: number;
+  refillsBy: Record<string, number>;
+  /** Why no refill is being made, when none is. */
+  refillHold: string | null;
+  callsPerMinute: number | null;
+  /** Starvation episodes: the send clock came due with nothing valid to send. */
+  starvation: number;
+  /** Total time the send clock spent waiting for a candidate, ms. */
+  starvationMs: number;
+  starvationMaxMs: number;
+  /** How long the current starvation episode has run, ms, or null. */
+  starvingForMs: number | null;
+  lastBatchAt: number | null;
+  lastBatchPlans: number;
+  lastBatchCandidates: number;
+  lastLatencyMs: number | null;
+  latencyP50Ms: number | null;
+  latencyP95Ms: number | null;
+  /** Mean age of a candidate when it was sent, ms. */
+  candidateAgeAtSendMs: number | null;
+  epoch: { turns: number; contextTokens: number; resets: number; persistent: boolean };
+  tokens: TokenTotals;
+  callsPerSent: number | null;
+  costPerSent: number | null;
+  tokensPerSent: number | null;
+}
+
+export interface CadenceStatus {
+  mode: CadenceMode;
+  minMs: number;
+  maxMs: number;
+  /** When the send loop next attempts a send. */
+  nextSendAt: number | null;
+  /** When the next message should land: the interval the operator asked for. */
+  sendTargetAt: number | null;
+  /** How early the loop starts so the message lands on target, ms. */
+  dispatchLeadMs: number;
+  attempts: number;
+  lastGapMs: number | null;
+  meanGapMs: number | null;
+  gapP50Ms: number | null;
+  gapP90Ms: number | null;
+  /** Share of realised gaps inside the configured band, 0-1. */
+  gapsInBand: number | null;
+  /** Why the last send slot passed without a message, when it did. */
+  lastHold: string | null;
+  /** Which kind of thing held it. Only adaptive cadence ever reports "semantic". */
+  lastHoldKind: "config" | "platform" | "account" | "starved" | "semantic" | null;
+  holds: Record<string, number>;
+  /** Sends Twitch or a gate refused, by reason. */
+  blockedBy: Record<string, number>;
+  /** Adaptive cadence choosing silence. */
+  semanticHolds: number;
+  semanticHoldsBy: Record<string, number>;
+  /** Strict cadence re-aiming a batch instead of going quiet. */
+  strictReroutes: number;
 }
 
 /** Which backend produces the chatter's messages. */
@@ -222,7 +366,10 @@ export interface BridgeStatus {
 export interface ProviderUsageStats {
   requests: number;
   failures: number;
+  /** Uncached input tokens only. Never the whole prompt. */
   inputTokens: number;
+  cacheCreationTokens: number;
+  cacheReadTokens: number;
   outputTokens: number;
   /** False once any request reported no counts and had to be estimated. */
   exact: boolean;
@@ -234,6 +381,8 @@ export const EMPTY_PROVIDER_USAGE: ProviderUsageStats = {
   requests: 0,
   failures: 0,
   inputTokens: 0,
+  cacheCreationTokens: 0,
+  cacheReadTokens: 0,
   outputTokens: 0,
   exact: true,
   averageLatencyMs: null,
@@ -299,14 +448,13 @@ export interface RealisedStatus {
     modelCalls: number;
     sent: number;
     callsPerSent: number | null;
+    /** Every input token (uncached + cache write + cache read) per sent message. */
     inputTokensPerSent: number | null;
     outputTokensPerSent: number | null;
+    costPerSent: number | null;
     latencyP50Ms: number | null;
     latencyP95Ms: number | null;
-    cheapSkips: number;
-    considered: number;
-    silence: number;
-    silenceRate: number | null;
+    candidates: number;
     dropped: number;
     droppedRate: number | null;
     stale: number;
@@ -332,14 +480,16 @@ export interface BotStatus {
   sendableSlots: number;
   sent: number;
   blocked: number;
-  /** Generated messages dropped for repeating one we already posted. */
-  skippedRepeats: number;
-  /** Turns where the model judged a real viewer would have said nothing. */
-  stayedQuiet: number;
-  /** Ticks that ended before any model call. These are the free ones. */
-  cheapSkips: number;
+  /** Candidates rejected by a post-gate at dispatch. */
+  dropped: number;
+  /** Our own lines that came back different from what we sent. */
+  integrityErrors: number;
   /** Model calls made, so cost per sent message is visible. */
   modelCalls: number;
+  generation: GenerationStatus | null;
+  cadence: CadenceStatus | null;
+  /** What the room is doing, kept apart from what the send clock is doing. */
+  room: RoomDiagnostics | null;
   /** One line describing the loaded knowledge base, for the status panel. */
   knowledge: string | null;
   /** The most recent decisions, newest last. Diagnostics only. */
@@ -353,8 +503,6 @@ export interface BotStatus {
   holdReason: string | null;
   /** Stream grounding, or null before auto mode has started. */
   stream: StreamStatus | null;
-  /** The last opportunity score and why. */
-  opportunity: { score: number; reasons: string[]; burst: boolean } | null;
   /** Realised-output measurement for sent messages. */
   realised: RealisedStatus | null;
 }
@@ -368,12 +516,7 @@ export interface AppState {
   maxInterval: number;
   /** Distinct non-bot chatters that must be talking before auto mode posts. */
   minChatters: number;
-  /**
-   * Off: the interval is the gap between any two messages, whichever account
-   * sends them. On: it is the gap between one account's own messages, so every
-   * signed-in account talks on its own timer and the room moves N times faster.
-   */
-  perAccountIntervals: boolean;
+  cadenceMode: CadenceMode;
   claude: ClaudeStatus;
   bot: BotStatus;
   provider: {
@@ -396,8 +539,8 @@ export interface StoredConfig {
   minInterval: number;
   maxInterval: number;
   minChatters: number;
-  /** Interval per account rather than per room. See `AppState`. */
-  perAccountIntervals: boolean;
+  /** How the interval is read. See `CadenceMode`. */
+  cadenceMode: CadenceMode;
   /** Write aligned session recordings (chat + stream metadata + our messages). */
   recordSessions: boolean;
   /** A file a local transcriber appends streamer speech to, or null. */
@@ -412,6 +555,10 @@ export interface StoredConfig {
   bridgeLaunchMode: BridgeLaunchMode;
   /** Minutes of idleness after which the warm worker is recycled. 0 disables. */
   bridgeIdleMinutes: number;
+  /** Claude Code `--effort` level for the chatter worker, or null for the CLI default. */
+  bridgeEffort: "low" | "medium" | "high" | null;
+  /** Pass `--exclude-dynamic-system-prompt-sections` to the chatter worker. */
+  bridgeLeanSystemPrompt: boolean;
   /**
    * The token for a *manually* launched bridge, encrypted with the OS keystore
    * via Electron safeStorage — and stored only when a keystore exists, because

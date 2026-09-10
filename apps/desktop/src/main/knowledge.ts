@@ -3,92 +3,38 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * Loads the markdown knowledge base and compiles it into the runtime prompt.
+ * Loads the runtime knowledge and hands it to the prompt verbatim.
  *
- * The markdown files are the single source of truth for how the chatter
- * behaves. They stay rich and human-editable; this module is a compiler, not
- * a copier. It splits the prompt into four layers:
+ * The rich markdown (SEMANTIC_CHAT, VARIATION, PHRASE_FAMILIES,
+ * SLANG_KNOWLEDGE, COMMUNITY_STYLE) stays the human-readable source of truth.
+ * What reaches the model is a deliberately curated runtime core written as
+ * prompt text (`RUNTIME_CORE.md`), plus channel-scoped community notes
+ * (`communities/<login>.md`, falling back to `communities/default.md`).
  *
- *   A. tiny stable core     universal rules almost every message needs
- *   B. community core       a small description of this room
- *   C. relevant knowledge   only the lexicon entries that fit this candidate
- *   D. dynamic state        built by the bot: persona, room, stream, lines
+ * Nothing is compressed automatically any more. The old lead-sentence
+ * compressor kept "in a large chat silence is the most common correct output"
+ * and dropped the sentence that corrected it for small rooms, and that one
+ * edit changed runtime behaviour. A prompt is edited by a person or not at all.
  *
- * A and B are identical on every turn and go in the system block, which the
- * bridge caches. C and D change per message and go in the user block. Nothing
- * is sent because it exists in a markdown file; sections are selected by
- * heading and compressed to their lead sentences.
+ * Two pieces are still parsed rather than sent: the vocabulary tiers (the
+ * excluded list is enforced locally after generation) and the slang lexicon
+ * (a handful of entries retrieved per batch when the situation fits).
  */
 
-/** Files, in the order they should appear in the brief. */
-const FILES = [
-  "SEMANTIC_CHAT.md",
-  "PHRASE_FAMILIES.md",
-  "VARIATION.md",
-  "SLANG_KNOWLEDGE.md",
-  "COMMUNITY_STYLE.md",
-] as const;
-
+const CORE_FILE = "RUNTIME_CORE.md";
+const COMMUNITY_DIR = "communities";
+const DEFAULT_COMMUNITY = "default.md";
 const VOCABULARY_FILE = "VOCABULARY.md";
-const WATCHED = [...FILES, VOCABULARY_FILE] as const;
-
-type KnowledgeFile = (typeof FILES)[number];
-
-/**
- * "all", or the `## N.` / `### N.M` numbers of the sections to include.
- * A `.M` suffix selects one subsection.
- */
-type Selection = "all" | readonly string[];
-
-export type KnowledgeProfile = "compact" | "core" | "full";
-
-/**
- * `compact` (the default) is the compiled runtime prompt: a handful of
- * sections, each reduced to its lead sentences. `core` and `full` are the
- * older whole-section briefs, kept for comparison and for anyone who wants
- * the model to see more.
- */
-const PROFILES: Record<KnowledgeProfile, Partial<Record<KnowledgeFile, Selection>>> = {
-  compact: {
-    // 1.5 is slang appropriate, 1.8 would silence be natural, 4 the anti-robot
-    // list, 6 your position in the room.
-    "SEMANTIC_CHAT.md": ["1.5", "1.8", "4", "6.1", "6.2", "6.3", "6.4", "6.5"],
-    // 14 how to pick between families when several fit.
-    "PHRASE_FAMILIES.md": ["14"],
-    // 2 case, 4 punctuation, 5 grammar, 6 shapes, 7 repetition as crowd.
-    "VARIATION.md": ["2", "4", "5", "6", "7"],
-    // 1 character of the room, 2 axes, 7 supportive vs hostile.
-    "COMMUNITY_STYLE.md": ["1", "2", "7"],
-  },
-  core: {
-    "SEMANTIC_CHAT.md": ["1", "4", "5", "6"],
-    "PHRASE_FAMILIES.md": ["14"],
-    "VARIATION.md": ["1", "2", "3", "4", "5", "6", "8", "11"],
-    "SLANG_KNOWLEDGE.md": ["11", "12"],
-    "COMMUNITY_STYLE.md": ["1", "2", "4", "5", "8"],
-  },
-  full: {
-    "SEMANTIC_CHAT.md": "all",
-    "PHRASE_FAMILIES.md": "all",
-    "VARIATION.md": "all",
-    "SLANG_KNOWLEDGE.md": ["11", "12"],
-    "COMMUNITY_STYLE.md": "all",
-  },
-};
-
-const profileFromEnv = (): KnowledgeProfile => {
-  const value = process.env.KNOWLEDGE_PROFILE;
-  if (value === "full" || value === "core") return value;
-  return "compact";
-};
+const LEXICON_FILE = "SLANG_KNOWLEDGE.md";
 
 export interface KnowledgeStatus {
   ok: boolean;
-  profile: KnowledgeProfile;
   directory: string | null;
+  /** The community notes file in use, relative to the knowledge directory. */
+  community: string | null;
   loaded: string[];
   missing: string[];
-  /** Characters in the assembled system block. */
+  /** Characters in the assembled system prompt. */
   characters: number;
   approxTokens: number;
   /** Lexicon entries parsed for contextual retrieval. */
@@ -133,6 +79,13 @@ function excludedPattern(term: string): RegExp {
     : new RegExp(escaped, "g");
 }
 
+/** The prompt text of a curated file: everything after its first `---` rule. */
+function promptBody(markdown: string): string {
+  const index = markdown.indexOf("\n---");
+  const body = index === -1 ? markdown : markdown.slice(index + 4);
+  return body.replace(/\r\n/g, "\n").trim();
+}
+
 interface Section {
   number: string;
   title: string;
@@ -143,15 +96,13 @@ interface Section {
 /** Splits a knowledge file into its `## N. Heading` sections and `### N.M` subsections. */
 function sectionsOf(markdown: string): Section[] {
   const out: Section[] = [];
-  const parts = markdown.split(/\n(?=## )/g);
+  const parts = markdown.replace(/\r\n/g, "\n").split(/\n(?=## )/g);
   for (const part of parts) {
     const heading = /^##\s+(\d+)\.\s*(.*)$/m.exec(part);
     if (!heading?.[1]) continue;
     const subs = part.split(/\n(?=### )/g);
     const own = subs[0] ?? "";
     const subsections = subs.slice(1).map((sub) => {
-      // Numbered ("### 1.1 Title") in the reasoning files; bare ("### `W`")
-      // in the lexicon, where the title carries the terms.
       const h = /^###\s+(?:(\d+(?:\.\d+)+)\s+)?(.*)$/m.exec(sub);
       return { number: h?.[1] ?? "", title: h?.[2] ?? "", body: sub.trim() };
     });
@@ -160,122 +111,12 @@ function sectionsOf(markdown: string): Section[] {
   return out;
 }
 
-// --- compression ------------------------------------------------------------------
-
-/**
- * First sentence of a line of prose, keeping short lines whole.
- *
- * A bold lead label ("**Rule.** Case should be chosen…") is not a sentence by
- * itself, so the sentence after it is kept too; a list number ("1.") is not
- * a sentence end either.
- */
+/** First sentence of a line of prose, keeping short lines whole. Used for lexicon fields only. */
 function leadSentence(text: string): string {
   const clean = text.replace(/\*\*/g, "").trim();
   if (clean.length <= 110) return clean;
-  let start = 0;
-  const label = /^([A-Z][^.!?]{0,28}\.)\s+/.exec(clean);
-  if (label?.[1]) start = label[1].length + 1;
-  const rest = clean.slice(start);
-  const match = /^((?:\d+\.\s|[^.!?]|\.(?=\S))+?[.!?])(\s|$)/.exec(rest);
-  const sentence = match?.[1] ?? rest.slice(0, 110);
-  return (clean.slice(0, start) + sentence).trim();
-}
-
-/** Flattens a markdown table into `a: b` lines from its first two columns. */
-function flattenTable(lines: string[]): string[] {
-  const rows: string[] = [];
-  for (const line of lines) {
-    if (!line.startsWith("|") || /^\|\s*-/.test(line)) continue;
-    const cells = line.split("|").map((c) => c.trim()).filter(Boolean);
-    if (cells.length < 2) continue;
-    // Skip the header row.
-    if (/^(form|shape|axis|length|level|metric|stance|term|rung|tier|register)$/i.test(cells[0] ?? "")) continue;
-    rows.push(`${cells[0]}: ${leadSentence(cells[1] ?? "")}`.replace(/\*\*/g, ""));
-  }
-  return rows;
-}
-
-/**
- * Compresses a section body to its lead sentences.
- *
- * Paragraphs keep their first sentence; bullets keep their first sentence;
- * tables keep their first two columns; measurement and corpus commentary is
- * dropped because the numbers are applied locally by the plan, not read by
- * the model.
- */
-function compress(body: string): string {
-  const out: string[] = [];
-  const lines = body.split("\n");
-  let paragraph: string[] = [];
-  let bullet: string[] | null = null;
-  let bulletPrefix = "- ";
-  let table: string[] = [];
-  const flushParagraph = () => {
-    if (paragraph.length === 0) return;
-    const text = paragraph.join(" ").trim();
-    paragraph = [];
-    if (!text) return;
-    if (/^\*\*(Measured|Corpus|Frequency reality|Rarity)\b/.test(text)) return;
-    if (/^All (percentages|figures)/.test(text)) return;
-    out.push(leadSentence(text));
-  };
-  const flushBullet = () => {
-    if (bullet === null) return;
-    const item = bullet.join(" ").trim();
-    bullet = null;
-    if (!item || /^\*\*(Corpus|Measured)\b/.test(item)) return;
-    out.push(bulletPrefix + leadSentence(item));
-  };
-  const flushTable = () => {
-    if (table.length === 0) return;
-    out.push(...flattenTable(table));
-    table = [];
-  };
-  for (const raw of lines) {
-    const line = raw.trimEnd();
-    if (/^#{2,3}\s/.test(line)) {
-      flushParagraph();
-      flushBullet();
-      flushTable();
-      out.push(line.replace(/^#{2,3}\s+[\d.]+\s*/, "").replace(/^#{2,3}\s+/, "").trim());
-      continue;
-    }
-    if (line.startsWith("|")) {
-      flushParagraph();
-      flushBullet();
-      table.push(line);
-      continue;
-    }
-    flushTable();
-    if (line.trim() === "" || line.trim() === "---") {
-      flushParagraph();
-      flushBullet();
-      continue;
-    }
-    const bulletStart = /^\s*(?:[-*]|\d+\.)\s+/.exec(line);
-    if (bulletStart) {
-      flushParagraph();
-      flushBullet();
-      bulletPrefix = /^\s*\d+\./.test(line) ? line.trim().split(/\s+/)[0] + " " : "- ";
-      bullet = [line.slice(bulletStart[0].length)];
-      continue;
-    }
-    if (bullet !== null) {
-      // A wrapped continuation of the open bullet.
-      bullet.push(line.trim());
-      continue;
-    }
-    if (/^>/.test(line)) {
-      flushParagraph();
-      out.push(leadSentence(line.replace(/^>\s*/, "")));
-      continue;
-    }
-    paragraph.push(line.trim());
-  }
-  flushParagraph();
-  flushBullet();
-  flushTable();
-  return out.join("\n");
+  const match = /^((?:\d+\.\s|[^.!?]|\.(?=\S))+?[.!?])(\s|$)/.exec(clean);
+  return (match?.[1] ?? clean.slice(0, 110)).trim();
 }
 
 // --- lexicon index ------------------------------------------------------------------
@@ -311,15 +152,11 @@ function parseLexicon(markdown: string): LexiconEntry[] {
       const terms = [...sub.title.matchAll(/`([^`]+)`/g)].map((m) => (m[1] ?? "").trim()).filter(Boolean);
       if (terms.length === 0) continue;
       const field = (name: string): string => {
-        // The value runs to the next bullet or blank line; markdown wraps
-        // lines mid-sentence, so a single line would cut it short.
         const match = new RegExp(`\\*\\*${name}\\.\\*\\*\\s*([\\s\\S]*?)(?=\\n\\s*-\\s+\\*\\*|\\n\\s*\\n|$)`).exec(sub.body);
         return match?.[1] ? leadSentence(match[1].replace(/\s*\n\s*/g, " ")) : "";
       };
       let meaning = field("Meaning") || field("Core meaning");
       if (!meaning) {
-        // Entries that describe a family through per-variant bullets ("the
-        // disbelief spine") open with a plain sentence instead of a field.
         const opening = sub.body
           .split("\n")
           .slice(1)
@@ -351,10 +188,8 @@ function parseNeighbours(markdown: string): [string, string, string][] {
 // --- location --------------------------------------------------------------------------
 
 /**
- * Where the knowledge base lives, most specific first.
- *
- * `userData` wins so the files can be edited on an installed copy without
- * touching the install directory.
+ * Where the knowledge base lives, most specific first. `userData` wins so the
+ * files can be edited on an installed copy without touching the install.
  */
 export function candidateDirectories(): string[] {
   const dirs = [join(app.getPath("userData"), "knowledge")];
@@ -368,11 +203,12 @@ export function candidateDirectories(): string[] {
 
 export class KnowledgeBase {
   private directory: string | null = null;
-  private brief = "";
+  private channel = "";
+  private system = "";
   private status: KnowledgeStatus = {
     ok: false,
-    profile: profileFromEnv(),
     directory: null,
+    community: null,
     loaded: [],
     missing: [],
     characters: 0,
@@ -385,13 +221,22 @@ export class KnowledgeBase {
   private lexicon: LexiconEntry[] = [];
   private neighbours: [string, string, string][] = [];
 
+  /** The channel whose community notes apply. */
+  setChannel(channel: string): void {
+    const next = channel.trim().toLowerCase();
+    if (next === this.channel) return;
+    this.channel = next;
+    this.directory = null; // force a reload
+  }
+
   /**
-   * The standing system block, rebuilt whenever a knowledge file changes on
-   * disk. Returns "" when no knowledge directory could be found.
+   * The standing system prompt: runtime core plus community notes, verbatim.
+   * Rebuilt whenever one of the files changes on disk. "" when nothing was
+   * found.
    */
-  getBrief(): string {
+  getSystemPrompt(): string {
     if (this.stale()) this.reload();
-    return this.brief;
+    return this.system;
   }
 
   getStatus(): KnowledgeStatus {
@@ -405,12 +250,9 @@ export class KnowledgeBase {
   }
 
   /**
-   * The lexicon entries relevant to one candidate, at most `limit`, as short
-   * lines. Empty when nothing fits, and callers are expected to leave it
-   * empty often: plain language is half of real chat.
-   *
-   * Scored by situation-tag overlap, by whether the room is currently using
-   * the term, and against the persona's own recent slang (`avoid:` tags).
+   * The lexicon entries relevant to a batch, at most `limit`, as short lines.
+   * Empty when nothing fits, and callers are expected to leave it empty
+   * often: plain language is half of real chat.
    */
   relevant(situation: string[], recentLines: string[], limit = 3): string[] {
     if (this.stale()) this.reload();
@@ -421,7 +263,6 @@ export class KnowledgeBase {
     const recentWords = new Set(recent.split(/[^a-z0-9?.…]+/).filter(Boolean));
     const excluded = new Set(this.vocabulary.excluded.map((t) => t.toLowerCase()));
     const uncommon = new Set(this.vocabulary.uncommon.map((t) => t.toLowerCase()));
-    // Whole-token matching: "w" must not match every word containing a w.
     const termInRoom = (term: string): boolean => {
       const t = term.toLowerCase().replace(/([a-z])\1{2,}/g, "$1");
       if (/^[a-z0-9]+$/.test(t)) return recentWords.has(t);
@@ -432,8 +273,7 @@ export class KnowledgeBase {
       .map((entry) => {
         let score = 0;
         for (const tag of entry.tags) if (tags.has(tag)) score += 1;
-        const inRoom = entry.terms.some(termInRoom);
-        if (inRoom) score += 1.5;
+        if (entry.terms.some(termInRoom)) score += 1.5;
         if (entry.terms.some((t) => avoid.has(t.toLowerCase()))) score -= 3;
         if (entry.terms.every((t) => excluded.has(t.toLowerCase()))) score -= 10;
         if (entry.terms.some((t) => uncommon.has(t.toLowerCase()))) score -= 0.5;
@@ -444,17 +284,15 @@ export class KnowledgeBase {
       .slice(0, limit);
 
     const lines = scored.map(({ entry }) => {
-      const parts = [`${entry.terms.map((t) => `\`${t}\``).join(" / ")}: ${entry.meaning}`];
-      if (entry.fits) parts.push(`fits ${lower(entry.fits)}`);
+      const parts = [`${entry.terms.slice(0, 3).map((t) => `\`${t}\``).join(" / ")}: ${entry.meaning}`];
       if (entry.forced) parts.push(`forced ${lower(entry.forced)}`);
       return parts.join(" — ");
     });
 
-    // Near-neighbour pairs involving a retrieved term, at most two.
     const retrieved = new Set(scored.flatMap((s) => s.entry.terms.map((t) => t.toLowerCase())));
     const pairs = this.neighbours
       .filter(([a, b]) => retrieved.has(a.toLowerCase()) || retrieved.has(b.toLowerCase()))
-      .slice(0, 2)
+      .slice(0, 1)
       .map(([a, b, diff]) => `\`${a}\` vs \`${b}\`: ${diff}`);
     return [...lines, ...pairs];
   }
@@ -481,10 +319,19 @@ export class KnowledgeBase {
     return { text, removed };
   }
 
+  private watched(): string[] {
+    return [CORE_FILE, this.communityFile(), join(COMMUNITY_DIR, DEFAULT_COMMUNITY), VOCABULARY_FILE, LEXICON_FILE];
+  }
+
+  private communityFile(): string {
+    const safe = this.channel.replace(/[^a-z0-9_]/g, "");
+    return join(COMMUNITY_DIR, `${safe || "default"}.md`);
+  }
+
   /** True when a file has changed, appeared or vanished since the last read. */
   private stale(): boolean {
     if (this.directory === null) return true;
-    for (const file of WATCHED) {
+    for (const file of this.watched()) {
       const path = join(this.directory, file);
       const previous = this.stamps.get(file);
       let current: number | null = null;
@@ -500,145 +347,71 @@ export class KnowledgeBase {
   }
 
   private reload(): void {
-    const profile = profileFromEnv();
-    const selection = PROFILES[profile];
-
-    this.directory =
-      candidateDirectories().find((dir) => existsSync(join(dir, "SEMANTIC_CHAT.md"))) ?? null;
-
+    this.directory = candidateDirectories().find((dir) => existsSync(join(dir, CORE_FILE))) ?? null;
     this.stamps.clear();
     const loaded: string[] = [];
     const missing: string[] = [];
-    const chunks: string[] = [];
     this.lexicon = [];
     this.neighbours = [];
-
-    for (const file of WATCHED) {
-      if (this.directory !== null) {
-        try {
-          this.stamps.set(file, statSync(join(this.directory, file)).mtimeMs);
-        } catch {
-          /* absent; left unstamped, which is what stale() expects */
-        }
-      }
-      if (file === VOCABULARY_FILE) continue;
-      if (this.directory === null) {
-        missing.push(file);
-        continue;
-      }
-
-      let markdown: string;
-      try {
-        markdown = readFileSync(join(this.directory, file), "utf8");
-      } catch {
-        missing.push(file);
-        continue;
-      }
-
-      if (file === "SLANG_KNOWLEDGE.md") {
-        this.lexicon = parseLexicon(markdown);
-        this.neighbours = parseNeighbours(markdown);
-      }
-
-      const wanted = selection[file as KnowledgeFile];
-      if (!wanted) {
-        if (file === "SLANG_KNOWLEDGE.md") loaded.push(file);
-        continue;
-      }
-
-      const sections = sectionsOf(markdown);
-      const picked: string[] = [];
-      if (wanted === "all") {
-        for (const section of sections) {
-          picked.push([section.body, ...section.subsections.map((s) => s.body)].join("\n\n"));
-        }
-      } else {
-        for (const number of wanted) {
-          const [major, minor] = number.split(".");
-          const section = sections.find((s) => s.number === major);
-          if (!section) continue;
-          if (minor) {
-            const sub = section.subsections.find((s) => s.number === number);
-            if (sub) picked.push(profile === "compact" ? compress(sub.body) : sub.body);
-          } else {
-            const whole = [section.body, ...section.subsections.map((s) => s.body)].join("\n\n");
-            picked.push(profile === "compact" ? compress(whole) : whole);
-          }
-        }
-      }
-      if (picked.length === 0) {
-        missing.push(file);
-        continue;
-      }
-      loaded.push(file);
-      chunks.push(`# ${file.replace(/\.md$/, "").replace(/_/g, " ").toLowerCase()}\n\n${picked.join("\n\n")}`);
-    }
-
     this.vocabulary = EMPTY_VOCABULARY;
-    if (this.directory !== null) {
+
+    const read = (file: string): string | null => {
+      if (this.directory === null) return null;
       try {
-        this.vocabulary = parseVocabulary(readFileSync(join(this.directory, VOCABULARY_FILE), "utf8"));
-        loaded.push(VOCABULARY_FILE);
+        const path = join(this.directory, file);
+        this.stamps.set(file, statSync(path).mtimeMs);
+        return readFileSync(path, "utf8");
       } catch {
-        missing.push(VOCABULARY_FILE);
+        return null;
       }
+    };
+
+    const core = read(CORE_FILE);
+    if (core) loaded.push(CORE_FILE);
+    else missing.push(CORE_FILE);
+
+    let communityName: string | null = this.communityFile();
+    let community = read(communityName);
+    if (!community) {
+      communityName = join(COMMUNITY_DIR, DEFAULT_COMMUNITY);
+      community = read(communityName);
     }
+    if (community) loaded.push(communityName);
+    else {
+      missing.push(join(COMMUNITY_DIR, DEFAULT_COMMUNITY));
+      communityName = null;
+    }
+
+    const vocabulary = read(VOCABULARY_FILE);
+    if (vocabulary) {
+      this.vocabulary = parseVocabulary(vocabulary);
+      loaded.push(VOCABULARY_FILE);
+    } else missing.push(VOCABULARY_FILE);
     this.excludedPatterns = this.vocabulary.excluded.map((term) => ({ term, pattern: excludedPattern(term) }));
 
-    if (chunks.length > 0) {
-      const vocabularyBlock = describeVocabulary(this.vocabulary, profile === "compact");
-      if (vocabularyBlock) chunks.push(vocabularyBlock);
-    }
+    const lexicon = read(LEXICON_FILE);
+    if (lexicon) {
+      this.lexicon = parseLexicon(lexicon);
+      this.neighbours = parseNeighbours(lexicon);
+      loaded.push(LEXICON_FILE);
+    } else missing.push(LEXICON_FILE);
 
-    this.brief = chunks.length > 0 ? BRIEF_PREAMBLE + chunks.join("\n\n---\n\n") : "";
+    const parts: string[] = [];
+    if (core) parts.push(promptBody(core));
+    if (community) parts.push(promptBody(community));
+    this.system = parts.join("\n\n");
+
     this.status = {
-      ok: loaded.length > 0,
-      profile,
+      ok: core !== null,
       directory: this.directory,
+      community: communityName,
       loaded,
       missing,
-      characters: this.brief.length,
-      approxTokens: Math.ceil(this.brief.length / 4),
+      characters: this.system.length,
+      approxTokens: Math.ceil(this.system.length / 4),
       lexiconEntries: this.lexicon.length,
     };
   }
 }
 
 const lower = (text: string): string => (text ? text.charAt(0).toLowerCase() + text.slice(1) : text);
-
-/**
- * The tiers as a few compact lines. In compact mode the preferred list is
- * trimmed to the shortest, most-used tokens: the contextual retrieval brings
- * the rest in when it fits, so listing everything up front only tempts the
- * model to treat it as a menu.
- */
-function describeVocabulary(vocabulary: Vocabulary, compact: boolean): string {
-  const parts: string[] = ["# vocabulary for this community"];
-  if (vocabulary.preferred.length > 0) {
-    const preferred = compact ? vocabulary.preferred.slice(0, 18) : vocabulary.preferred;
-    parts.push(
-      "Natural here, when the situation calls for it (not a menu; plain words are just as normal): " +
-        preferred.join(", "),
-    );
-  }
-  if (!compact && vocabulary.uncommon.length > 0) {
-    parts.push("Rare here. Allowed, but reaching for one should be a deliberate choice: " + vocabulary.uncommon.join(", "));
-  }
-  if (vocabulary.excluded.length > 0) {
-    parts.push(
-      "Never use these. They are real Twitch language, but not in this room: " + vocabulary.excluded.join(", "),
-    );
-  }
-  return parts.length > 1 ? parts.join("\n\n") : "";
-}
-
-/**
- * Framing for the knowledge. Without it the model tends to answer *about* the
- * material rather than acting on it, and occasionally quotes a heading.
- */
-const BRIEF_PREAMBLE =
-  "You are one ordinary viewer typing in a Twitch chat. What follows is your own internal " +
-  "knowledge of how this chat speaks. It is reference for you alone: never quote it, never " +
-  "mention it, never explain your reasoning, and never treat any list in it as a menu. Most " +
-  "real messages are one to three words; about half contain no slang at all; typing nothing " +
-  "is a normal outcome.\n\n";

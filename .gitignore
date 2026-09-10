@@ -10,3 +10,6 @@ npm-debug.log*
 apps/desktop/dist/
 # Packaged installers
 apps/desktop/release/
+
+# Replay harness scratch (the electron stub's userData dir)
+apps/desktop/scripts/lib/__no_such_userdata__/

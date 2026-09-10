@@ -1,18 +1,20 @@
 import type { ActiveProfile, ProfileMetrics } from "./profiles";
 import { isQuestion } from "./room";
+import { EMPTY_TOKENS, type TokenTotals } from "../shared/types";
 
 /**
- * Measures what actually reached Twitch.
+ * Measures what actually reached Twitch, and what it cost.
  *
  * Sampling a realistic length proves nothing about the messages that land in
  * chat: every gate after generation alters the population. So the sent
  * messages are measured with exactly the definitions `scripts/analyse-corpus.cjs`
  * applies to the corpus, and compared against the active profile. The
  * comparison is distribution-level over a rolling window; it never forces
- * the next message. It produces warnings for a person to read.
+ * the next message.
  *
- * Also the cost side: model calls, tokens and latency per sent message, and
- * the session-level quality patterns that no single message can show.
+ * The cost side is batch-aware. The number that matters is model calls per
+ * successful sent message; the tokens behind it are kept by kind, because a
+ * prompt that is mostly cache reads costs a tenth of one that is not.
  */
 
 const EMOJI = /\p{Extended_Pictographic}/u;
@@ -61,12 +63,21 @@ export interface SentRecord {
   act: string;
   target: string;
   phase: string;
-  /** Slang tokens the message used, from the preferred/uncommon tiers. */
   slang: string[];
   topic: string | null;
-  inputTokens: number;
-  outputTokens: number;
+  /** How old the candidate was when it went out. */
+  candidateAgeMs: number;
+}
+
+export interface BatchRecord {
+  at: number;
+  plans: number;
+  candidates: number;
+  /** Candidates that passed intake into the buffer. */
+  valid: number;
   latencyMs: number;
+  tokens: TokenTotals;
+  ok: boolean;
 }
 
 export interface RealisedDistribution {
@@ -92,12 +103,10 @@ export interface CostMetrics {
   callsPerSent: number | null;
   inputTokensPerSent: number | null;
   outputTokensPerSent: number | null;
+  costPerSent: number | null;
   latencyP50Ms: number | null;
   latencyP95Ms: number | null;
-  cheapSkips: number;
-  considered: number;
-  silence: number;
-  silenceRate: number | null;
+  candidates: number;
   dropped: number;
   droppedRate: number | null;
   stale: number;
@@ -145,7 +154,7 @@ function distribution(records: SentRecord[]): RealisedDistribution {
   };
 }
 
-function percentile(values: number[], p: number): number | null {
+export function percentile(values: number[], p: number): number | null {
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? null;
@@ -156,16 +165,37 @@ export class Metrics {
   private sessionTotals = {
     sent: 0,
     modelCalls: 0,
-    cheapSkips: 0,
-    considered: 0,
-    silence: 0,
+    failedCalls: 0,
+    candidates: 0,
+    validCandidates: 0,
+    invalidated: 0,
+    invalidatedBy: {} as Record<string, number>,
+    /** Send slots that found the buffer empty. One per episode, not per retry. */
+    starvation: 0,
+    /** Total time the send clock spent waiting for a candidate, ms. */
+    starvationMs: 0,
+    starvationMaxMs: 0,
+    /** Refill requests started, and what triggered them. */
+    refills: 0,
+    refillsBy: {} as Record<string, number>,
+    /** Room passes that ingested at least one new line, and the lines they carried. */
+    roomUpdates: 0,
+    roomLines: 0,
+    /** Dispatches attempted, whatever the outcome. */
+    sendAttempts: 0,
+    /** Sends Twitch or a gate refused, by reason. */
+    blockedBy: {} as Record<string, number>,
+    /** Adaptive cadence choosing silence, by reason. */
+    semanticHolds: 0,
+    semanticHoldsBy: {} as Record<string, number>,
+    /** Strict cadence re-aiming a batch instead of going quiet. */
+    strictReroutes: 0,
     dropped: 0,
     stale: 0,
     duplicates: 0,
     semanticDuplicates: 0,
     overLength: 0,
-    inputTokens: 0,
-    outputTokens: 0,
+    tokens: { ...EMPTY_TOKENS } as TokenTotals,
   };
   private sessionAccumulator = {
     n: 0,
@@ -185,25 +215,97 @@ export class Metrics {
     lengths: [] as number[],
   };
   private latencies: number[] = [];
+  private dispatchTimes: number[] = [];
+  private candidateAges: number[] = [];
+  private sentGaps: number[] = [];
+  private lastSentAt: number | null = null;
+  private lastBatch: BatchRecord | null = null;
 
-  recordModelCall(inputTokens: number, outputTokens: number, latencyMs: number): void {
-    this.sessionTotals.modelCalls += 1;
-    this.sessionTotals.inputTokens += inputTokens;
-    this.sessionTotals.outputTokens += outputTokens;
-    this.latencies.push(latencyMs);
-    if (this.latencies.length > 200) this.latencies.shift();
+  recordBatch(record: BatchRecord): void {
+    const t = this.sessionTotals;
+    t.modelCalls += 1;
+    if (!record.ok) t.failedCalls += 1;
+    t.candidates += record.candidates;
+    t.validCandidates += record.valid;
+    t.tokens.input += record.tokens.input;
+    t.tokens.cacheWrite += record.tokens.cacheWrite;
+    t.tokens.cacheRead += record.tokens.cacheRead;
+    t.tokens.output += record.tokens.output;
+    if (typeof record.tokens.costUsd === "number") t.tokens.costUsd = (t.tokens.costUsd ?? 0) + record.tokens.costUsd;
+    if (!record.tokens.exact) t.tokens.exact = false;
+    if (record.ok) {
+      this.latencies.push(record.latencyMs);
+      if (this.latencies.length > 200) this.latencies.shift();
+    }
+    this.lastBatch = record;
   }
 
-  recordCheapSkip(): void {
-    this.sessionTotals.cheapSkips += 1;
+  recordInvalidation(reason: string): void {
+    this.sessionTotals.invalidated += 1;
+    this.sessionTotals.invalidatedBy[reason] = (this.sessionTotals.invalidatedBy[reason] ?? 0) + 1;
   }
 
-  recordConsidered(): void {
-    this.sessionTotals.considered += 1;
+  /** The send clock found no candidate. Counted once per episode. */
+  recordStarvation(): void {
+    this.sessionTotals.starvation += 1;
   }
 
-  recordSilence(): void {
-    this.sessionTotals.silence += 1;
+  /** The episode ended: a candidate arrived after `ms` of waiting. */
+  recordStarvationEnd(ms: number): void {
+    this.sessionTotals.starvationMs += Math.max(0, Math.round(ms));
+    this.sessionTotals.starvationMaxMs = Math.max(this.sessionTotals.starvationMaxMs, Math.round(ms));
+  }
+
+  recordRefill(trigger: string): void {
+    this.sessionTotals.refills += 1;
+    this.sessionTotals.refillsBy[trigger] = (this.sessionTotals.refillsBy[trigger] ?? 0) + 1;
+  }
+
+  recordRoomUpdate(lines: number): void {
+    this.sessionTotals.roomUpdates += 1;
+    this.sessionTotals.roomLines += lines;
+  }
+
+  recordSendAttempt(): void {
+    this.sessionTotals.sendAttempts += 1;
+  }
+
+  recordBlocked(reason: string): void {
+    const key = reason.slice(0, 60);
+    this.sessionTotals.blockedBy[key] = (this.sessionTotals.blockedBy[key] ?? 0) + 1;
+  }
+
+  recordSemanticHold(reason: string): void {
+    this.sessionTotals.semanticHolds += 1;
+    this.sessionTotals.semanticHoldsBy[reason] = (this.sessionTotals.semanticHoldsBy[reason] ?? 0) + 1;
+  }
+
+  recordStrictReroute(): void {
+    this.sessionTotals.strictReroutes += 1;
+  }
+
+  /** How long one dispatch took from decision to landed message. */
+  recordDispatchMs(ms: number): void {
+    this.dispatchTimes.push(Math.max(0, Math.round(ms)));
+    if (this.dispatchTimes.length > 60) this.dispatchTimes.shift();
+  }
+
+  /**
+   * The lead the send clock needs so a message *lands* on its target rather
+   * than merely starting then. Median, never more than half the floor of the
+   * configured interval, so a slow composer can never collapse the cadence.
+   */
+  dispatchLeadMs(cap: number): number {
+    const p50 = percentile(this.dispatchTimes, 0.5);
+    if (p50 === null) return 0;
+    return Math.max(0, Math.min(Math.round(cap), p50));
+  }
+
+  /** The realised gap against the configured band, for the panel. */
+  gapsInBand(minMs: number, maxMs: number): { inside: number; total: number } {
+    const total = this.sentGaps.length;
+    const inside = this.sentGaps.filter((g) => g >= minMs && g <= maxMs).length;
+    return { inside, total };
   }
 
   recordDrop(kind: "stale" | "duplicate" | "semantic-duplicate" | "over-length" | "other"): void {
@@ -221,6 +323,13 @@ export class Metrics {
     this.sentRecords.push(record);
     if (this.sentRecords.length > WINDOW) this.sentRecords.shift();
     this.sessionTotals.sent += 1;
+    this.candidateAges.push(record.candidateAgeMs);
+    if (this.candidateAges.length > 200) this.candidateAges.shift();
+    if (this.lastSentAt !== null) {
+      this.sentGaps.push(record.at - this.lastSentAt);
+      if (this.sentGaps.length > 200) this.sentGaps.shift();
+    }
+    this.lastSentAt = record.at;
     const a = this.sessionAccumulator;
     a.n += 1;
     if (record.style.words === 1) a.oneWord += 1;
@@ -253,6 +362,33 @@ export class Metrics {
     return this.sentRecords.slice(-limit);
   }
 
+  totals() {
+    return {
+      ...this.sessionTotals,
+      invalidatedBy: { ...this.sessionTotals.invalidatedBy },
+      refillsBy: { ...this.sessionTotals.refillsBy },
+      blockedBy: { ...this.sessionTotals.blockedBy },
+      semanticHoldsBy: { ...this.sessionTotals.semanticHoldsBy },
+      tokens: { ...this.sessionTotals.tokens },
+      lastBatch: this.lastBatch,
+      dispatchP50Ms: percentile(this.dispatchTimes, 0.5),
+      latencyP50Ms: percentile(this.latencies, 0.5),
+      latencyP95Ms: percentile(this.latencies, 0.95),
+      lastLatencyMs: this.latencies[this.latencies.length - 1] ?? null,
+      candidateAgeAtSendMs:
+        this.candidateAges.length === 0
+          ? null
+          : Math.round(this.candidateAges.reduce((a, b) => a + b, 0) / this.candidateAges.length),
+      gaps: {
+        last: this.sentGaps[this.sentGaps.length - 1] ?? null,
+        mean: this.sentGaps.length === 0 ? null : Math.round(this.sentGaps.reduce((a, b) => a + b, 0) / this.sentGaps.length),
+        p50: percentile(this.sentGaps, 0.5),
+        p90: percentile(this.sentGaps, 0.9),
+        all: [...this.sentGaps],
+      },
+    };
+  }
+
   private sessionDistribution(): RealisedDistribution {
     const a = this.sessionAccumulator;
     const sorted = [...a.lengths].sort((x, y) => x - y);
@@ -274,12 +410,7 @@ export class Metrics {
     };
   }
 
-  /**
-   * Distribution-level warnings against the reference. Tolerances are wide on
-   * purpose: the point is to notice a systematic drift, not to chase the
-   * reference message by message. A short-message-heavy room and a quiet
-   * conversational one legitimately differ from the pooled corpus.
-   */
+  /** Distribution-level warnings against the reference. Wide tolerances on purpose. */
   private warnings(window: RealisedDistribution, reference: ActiveProfile | null): string[] {
     if (!reference || window.sample < MIN_SAMPLE) return [];
     const ref = reference.metrics;
@@ -305,16 +436,12 @@ export class Metrics {
     return out;
   }
 
-  /**
-   * Session-level patterns. Diagnostics, not rules: a rigid next-message rule
-   * is only justified once a specific failure has been demonstrated.
-   */
+  /** Session-level patterns. Diagnostics, not rules. */
   private quality(): string[] {
     const recent = this.sentRecords.slice(-40);
     if (recent.length < 10) return [];
     const out: string[] = [];
 
-    // Consecutive questions / streamer-directed messages across the room.
     let questionRun = 0;
     let streamerRun = 0;
     for (const r of recent.slice(-6)) {
@@ -324,7 +451,6 @@ export class Metrics {
     if (questionRun >= 3) out.push(`${questionRun} consecutive questions`);
     if (streamerRun >= 4) out.push(`${streamerRun} consecutive streamer-directed messages`);
 
-    // Per-persona repetition.
     const byIdentity = new Map<string, SentRecord[]>();
     for (const r of recent) {
       const list = byIdentity.get(r.identity) ?? [];
@@ -345,7 +471,6 @@ export class Metrics {
       if (records.length >= 10 && caps === 0) out.push(`${identity} never uses caps`);
     }
 
-    // Topic fixation across the room.
     const topics = recent.slice(-12).map((r) => r.topic).filter((t): t is string => t !== null);
     if (topics.length >= 8) {
       const counts = new Map<string, number>();
@@ -354,7 +479,6 @@ export class Metrics {
       if (n / topics.length > 0.8) out.push(`topic fixation on "${top}"`);
     }
 
-    // Excessive hype / absence of plain low-energy output.
     const loud = recent.filter((r) => r.style.casing === "caps" && (r.style.stretch || r.style.emoji)).length;
     if (loud / recent.length > 0.5) out.push("excessive hype: over half of recent messages are loud");
     const plain = recent.filter(
@@ -362,7 +486,6 @@ export class Metrics {
     ).length;
     if (recent.length >= 20 && plain === 0) out.push("no plain low-energy messages in the last 20+");
 
-    // Style collapse: every persona with the same casing profile.
     if (byIdentity.size >= 3) {
       const capsShares = [...byIdentity.values()]
         .filter((records) => records.length >= 5)
@@ -378,7 +501,8 @@ export class Metrics {
   report(reference: ActiveProfile | null): RealisedReport {
     const window = distribution(this.sentRecords);
     const t = this.sessionTotals;
-    const rate = (k: number) => (t.considered === 0 ? null : Number((k / t.considered).toFixed(3)));
+    const promptTokens = t.tokens.input + t.tokens.cacheWrite + t.tokens.cacheRead;
+    const rate = (k: number) => (t.candidates === 0 ? null : Number((k / t.candidates).toFixed(3)));
     return {
       window,
       session: this.sessionDistribution(),
@@ -389,14 +513,12 @@ export class Metrics {
         modelCalls: t.modelCalls,
         sent: t.sent,
         callsPerSent: t.sent === 0 ? null : Number((t.modelCalls / t.sent).toFixed(2)),
-        inputTokensPerSent: t.sent === 0 ? null : Math.round(t.inputTokens / t.sent),
-        outputTokensPerSent: t.sent === 0 ? null : Math.round(t.outputTokens / t.sent),
+        inputTokensPerSent: t.sent === 0 ? null : Math.round(promptTokens / t.sent),
+        outputTokensPerSent: t.sent === 0 ? null : Math.round(t.tokens.output / t.sent),
+        costPerSent: t.sent === 0 || t.tokens.costUsd === null ? null : Number((t.tokens.costUsd / t.sent).toFixed(4)),
         latencyP50Ms: percentile(this.latencies, 0.5),
         latencyP95Ms: percentile(this.latencies, 0.95),
-        cheapSkips: t.cheapSkips,
-        considered: t.considered,
-        silence: t.silence,
-        silenceRate: rate(t.silence),
+        candidates: t.candidates,
         dropped: t.dropped,
         droppedRate: rate(t.dropped),
         stale: t.stale,

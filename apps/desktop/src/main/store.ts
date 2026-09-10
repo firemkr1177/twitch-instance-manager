@@ -6,6 +6,7 @@ import {
   EMPTY_PROVIDER_USAGE,
   MAX_SLOTS,
   type BridgeLaunchMode,
+  type CadenceMode,
   type ClaudeUsage,
   type ProviderKind,
   type ProviderUsageStats,
@@ -26,7 +27,9 @@ const DEFAULTS: StoredConfig = {
   minInterval: 8,
   maxInterval: 20,
   minChatters: 1,
-  perAccountIntervals: false,
+  // The interval is the spacing while the room warrants activity. Strict
+  // treats it as a production target and is opt-in.
+  cadenceMode: "adaptive",
   // Aligned recordings of this channel are the dataset the runtime most
   // needs; on by default, editable in config.json.
   recordSessions: true,
@@ -43,6 +46,8 @@ const DEFAULTS: StoredConfig = {
   // needs no stored secret at all.
   bridgeLaunchMode: "managed",
   bridgeIdleMinutes: 30,
+  bridgeEffort: "low",
+  bridgeLeanSystemPrompt: true,
   bridgeManualTokenEncrypted: null,
   bridgeUsage: { ...EMPTY_PROVIDER_USAGE },
 };
@@ -88,10 +93,7 @@ export class Store {
         // means the first thing a launch does is start typing. It is always a
         // decision made after the window is open.
         autoModeEnabled: false,
-        perAccountIntervals:
-          typeof raw.perAccountIntervals === "boolean"
-            ? raw.perAccountIntervals
-            : DEFAULTS.perAccountIntervals,
+        cadenceMode: raw.cadenceMode === "strict" ? "strict" : "adaptive",
         recordSessions:
           typeof raw.recordSessions === "boolean" ? raw.recordSessions : DEFAULTS.recordSessions,
         transcriptFile:
@@ -118,6 +120,14 @@ export class Store {
         bridgeIdleMinutes: clampIdleMinutes(
           number(raw.bridgeIdleMinutes, DEFAULTS.bridgeIdleMinutes),
         ),
+        bridgeEffort:
+          raw.bridgeEffort === "low" || raw.bridgeEffort === "medium" || raw.bridgeEffort === "high"
+            ? raw.bridgeEffort
+            : raw.bridgeEffort === null
+              ? null
+              : DEFAULTS.bridgeEffort,
+        bridgeLeanSystemPrompt:
+          typeof raw.bridgeLeanSystemPrompt === "boolean" ? raw.bridgeLeanSystemPrompt : DEFAULTS.bridgeLeanSystemPrompt,
         bridgeManualTokenEncrypted:
           typeof raw.bridgeManualTokenEncrypted === "string" ? raw.bridgeManualTokenEncrypted : null,
         bridgeUsage: readProviderUsage(raw.bridgeUsage),
@@ -239,16 +249,26 @@ export class Store {
     this.write();
   }
 
-  /**
-   * When on, the interval is what each account waits between its own messages,
-   * rather than what the room waits between any two messages.
-   */
-  get perAccountIntervals(): boolean {
-    return this.data.perAccountIntervals;
+  get cadenceMode(): CadenceMode {
+    return this.data.cadenceMode;
   }
 
-  setPerAccountIntervals(enabled: boolean): void {
-    this.data.perAccountIntervals = enabled;
+  setCadenceMode(mode: CadenceMode): void {
+    this.data.cadenceMode = mode === "strict" ? "strict" : "adaptive";
+    this.write();
+  }
+
+  get bridgeEffort(): "low" | "medium" | "high" | null {
+    return this.data.bridgeEffort;
+  }
+
+  get bridgeLeanSystemPrompt(): boolean {
+    return this.data.bridgeLeanSystemPrompt;
+  }
+
+  setBridgeWorkerOptions(effort: "low" | "medium" | "high" | null, leanSystemPrompt: boolean): void {
+    this.data.bridgeEffort = effort;
+    this.data.bridgeLeanSystemPrompt = leanSystemPrompt;
     this.write();
   }
 
@@ -367,6 +387,8 @@ function readProviderUsage(raw: unknown): ProviderUsageStats {
     requests: number(source.requests, 0),
     failures: number(source.failures, 0),
     inputTokens: number(source.inputTokens, 0),
+    cacheCreationTokens: number(source.cacheCreationTokens, 0),
+    cacheReadTokens: number(source.cacheReadTokens, 0),
     outputTokens: number(source.outputTokens, 0),
     exact: typeof source.exact === "boolean" ? source.exact : true,
     averageLatencyMs:

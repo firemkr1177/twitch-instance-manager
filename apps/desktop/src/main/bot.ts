@@ -1,12 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ViewManager } from "./views";
+import type { ChatRow, SendGate, SendResult } from "./views";
 import { Store } from "./store";
 import { KnowledgeBase } from "./knowledge";
-import { Room, isQuestion, primaryConcept, type RoomMessage } from "./room";
+import { Room, isQuestion, primaryConcept, type IntegrityEvent, type RoomMessage } from "./room";
 import {
-  describeHabits,
-  describePersona,
   driftMood,
   newMemory,
   newSessionMood,
@@ -19,148 +17,273 @@ import {
 import { FileTailTranscript, StreamState } from "./stream";
 import { ProfileLibrary, type ActiveProfile } from "./profiles";
 import {
-  OPPORTUNITY_THRESHOLD,
-  buildPlan,
+  assessRoom,
+  buildBatch,
   deriveIntent,
+  describeAvoidance,
   overLength,
-  planBrief,
-  scoreOpportunity,
+  wasRerouted,
+  NO_AVOIDANCE,
+  type Avoidance,
   type MessagePlan,
-  type Opportunity,
-  type Relation,
+  type PlanPersona,
+  type RoomAssessment,
 } from "./plan";
-import { Metrics, styleOf } from "./metrics";
+import { CandidateBuffer, type Candidate, type InvalidReason } from "./candidates";
+import { buildBatchPrompt, parseBatch } from "./generation";
+import { Metrics, percentile, styleOf } from "./metrics";
 import { SessionRecorder } from "./recorder";
-import type { BotDecision, BotStatus } from "../shared/types";
+import type { BatchRequest, BatchResult } from "./providers/manager";
+import type {
+  BotDecision,
+  BotStatus,
+  CadenceMode,
+  CadenceStatus,
+  GenerationStatus,
+  RoomDiagnostics,
+} from "../shared/types";
+
+/**
+ * Why the send loop passed on a slot.
+ *
+ *   config    the operator's own settings say not to (auto mode off, too few chatters)
+ *   platform  Twitch, the provider or the app itself is in the way
+ *   account   no account may take this turn right now
+ *   starved   there is nothing valid to send yet
+ *   semantic  adaptive cadence chose silence. Never produced in strict mode.
+ */
+type HoldKind = "config" | "platform" | "account" | "starved" | "semantic";
+
+interface Hold {
+  reason: string;
+  kind: HoldKind;
+}
+import { EMPTY_TOKENS } from "../shared/types";
 
 /**
  * Auto mode.
  *
- * The room decides, not the accounts. One tick looks at one shared room and
- * one shared view of the stream, asks whether there is an *opportunity* to say
- * anything, and only then picks one persona, builds a local plan for the kind
- * of message that fits, and makes at most one model call for the wording.
+ * The application owns timing, account selection, eligibility, Twitch's
+ * limits, the room, the stream, message identity, freshness, duplicates and
+ * whether generation is warranted. The model owns one thing: turning a small
+ * local plan into natural wording.
  *
- * Everything cheap happens before the expensive call. A timer expiring is a
- * reason to consider a message, never a reason to manufacture one.
+ * Three loops, three clocks, three responsibilities. They share state but
+ * never each other's timing:
+ *
+ *   room        scrape chat into the id-keyed room, verify our own echoes,
+ *               refresh the derived view, prune the buffer. Cheap and local;
+ *               it never calls the model. New lines drive it; a ~250 ms poll
+ *               only exists because Twitch's DOM has no event to subscribe to.
+ *   generation  when the buffer runs low, one model call turns several local
+ *               plans into several candidates for several accounts. Triggered
+ *               by room events and by the buffer draining, never by the clock
+ *               the operator configured.
+ *   send        the room's send clock. One valid candidate per configured
+ *               interval, across the whole fleet. It never waits on the model
+ *               and never waits on an ingest pass.
+ *
+ * The interval the operator sets belongs to the send loop alone. "Should we
+ * speak at all" is a question for adaptive cadence only, asked in the send
+ * loop; in strict cadence the room's semantics change *what* is generated
+ * (see `Avoidance`), never whether the clock runs.
+ *
+ * The model is never asked whether the turn should exist.
  */
 
-export interface CommentSource {
-  generateComment(prompt: string, systemPrompt?: string): Promise<string | null>;
+export interface BatchSource {
+  generateBatch(request: BatchRequest): Promise<BatchResult>;
   isRateLimited(): boolean;
   holdReason?(): string | null;
+  supportsSessions?(): boolean;
+}
+
+/** What the scheduler needs from the Twitch views. */
+export interface ChatViews {
+  readChat(limit: number): Promise<ChatRow[]>;
+  sendGate(slot: number, waitMs?: number): Promise<SendGate>;
+  injectMessage(slot: number, message: string, options?: { gateWaitMs?: number }): Promise<SendResult>;
+  readStreamMeta?(channel: string): Promise<{ title: string | null; category: string | null; live: boolean | null; viewers: number | null } | null>;
+  resetComposer?(slot: number): void;
 }
 
 /** Chatters only count towards the minimum while they are still talking. */
 const ACTIVITY_WINDOW_MS = 5 * 60 * 1000;
 
-const TICK_FLOOR_MS = 400;
-const TICK_CEILING_MS = 2000;
-const PER_ACCOUNT_TICK_MS = 250;
+/**
+ * The room loop's floor. Twitch's chat DOM offers nothing to subscribe to, so
+ * new lines are found by looking; this is how often we look, not how often
+ * anything is recomputed. Everything downstream is driven by what the look
+ * found. Never exposed as a setting.
+ */
+const ROOM_POLL_MS = 250;
+/** How long the derived room view is trusted before it is recomputed. */
+const ROOM_VIEW_TTL_MS = 500;
+/** How often the buffer is re-judged when the room itself has not changed. */
+const PRUNE_TTL_MS = 500;
+/** The send loop's resolution when the next send is far away, and when it is close. */
+const SEND_TICK_MAX_MS = 200;
+const SEND_TICK_MIN_MS = 20;
+/** The generation loop's safety heartbeat. Refills are normally event-driven. */
+const GENERATION_TICK_MS = 300;
+
+/**
+ * How long the send loop waits before re-testing a hold. Starvation is
+ * re-tested almost immediately — a candidate can land at any moment and the
+ * cadence is already late — while a semantic hold in adaptive mode is a
+ * decision, not a queue, and does not need re-deciding twice a second.
+ */
+const RETRY_MS = {
+  starved: 40,
+  account: 100,
+  platform: 250,
+  config: 500,
+  semantic: 500,
+};
 
 /**
  * Twitch's own ceiling for an ordinary account is 20 messages in 30 seconds;
- * crossing it earns a global chat suspension, not a dropped message. The
- * budget below sits under it so no interval setting can walk an account into
- * one: the setting controls pacing, this controls survival.
+ * crossing it earns a global chat suspension. The budget sits under it.
  */
 const SEND_BUDGET = 18;
 const SEND_WINDOW_MS = 30_000;
 
-/** A configured interval this short means the operator wants a busy room. */
-const FAST_INTERVAL_MS = 3000;
-
 /** How often stream metadata is re-read while auto mode runs. */
 const META_REFRESH_MS = 60_000;
+/** How long a cheap availability probe is trusted. */
+const AVAILABILITY_TTL_MS = 3_000;
+/** Slots probed together when they have no reading at all. */
+const MAX_PARALLEL_PROBES = 12;
+/** The dispatch path's composer wait: the probes already said the box is there. */
+const DISPATCH_GATE_WAIT_MS = 1_500;
+/** A slot that posted something other than its candidate sits out this long. */
+const INTEGRITY_QUARANTINE_MS = 30_000;
 
-/**
- * How long the pre-flight check waits for a chat view that has not finished
- * mounting its composer. Short, because this runs before the model call on
- * every turn; the send itself waits longer, by which point the turn is already
- * paid for.
- */
-const GATE_WAIT_MS = 1500;
+/** Buffer policy. Measurable and configurable, not folklore. */
+export const BUFFER_POLICY = {
+  /** Refill when this many valid candidates or fewer remain. */
+  refillDepth: 2,
+  batchMin: 4,
+  batchMax: 8,
+  /** Wait at least this long between two model calls. */
+  minGapMs: 400,
+  /** Wait this long after a failed model call. */
+  failureBackoffMs: 2_500,
+  /** How far ahead a batch may reach: the time its candidates can stay fresh. */
+  freshnessBudgetMs: 40_000,
+};
 
-/**
- * The floor between one account's messages, whatever the arithmetic says.
- *
- * Intervals are measured from the moment a turn starts rather than the moment
- * its message lands, so generating and sending do not pile on top of the gap
- * the operator asked for. That subtraction can put the next slot in the past
- * after a slow turn, which would fire it immediately; this is what stops the
- * catch-up from becoming a burst.
- */
-const REARM_FLOOR_MS = 1200;
+/** Session epoch policy for a persistent provider. */
+export const EPOCH_POLICY = {
+  /**
+   * Reset the model conversation once it reads this many tokens per turn.
+   * Every turn re-reads the whole conversation at the cache-read rate, so the
+   * average context is half this figure; at 24k that is about thirty turns,
+   * roughly 150 sends, four minutes at a 1–2 s cadence.
+   */
+  contextTokenLimit: 24_000,
+  /** Or after this many turns, whichever comes first. */
+  turnLimit: 40,
+  /** Recent lines a fresh epoch opens with. */
+  snapshotLines: 14,
+  /** Most lines one delta carries; older ones are summarised as a count. */
+  deltaLines: 40,
+};
 
 const DECISION_LOG_LIMIT = 20;
 const DEBUG = process.env.CHATTER_DEBUG === "1";
 
 /** Matches emoji so their use can be controlled locally. */
 const EMOJI = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2190}-\u{21FF}]/gu;
-
 /** Looks like a channel emote code: lowercase prefix then a capital. */
 const EMOTE_SHAPE = /^[a-z0-9]{2,}[A-Z][A-Za-z0-9]*$/;
 
-/**
- * How the model declines to speak. Silence is a legitimate output — a viewer
- * reads far more than they type — so a turn that produces one of these is a
- * success, not a failure, and must not be posted.
- */
-const DECLINED = /^[([]?\s*(nothing|no message|nothing to say|silence|skip|pass)\s*[)\]]?[.!]?$/i;
+interface Availability {
+  ready: boolean;
+  reason: string | null;
+  checkedAt: number;
+  cooldownUntil: number;
+}
 
-/** Labels an older prompt format taught the model; stripped if they come back. */
-const LEGACY_INTENTS = new Set([
-  "greet", "welcome_back", "acknowledge", "react", "hype", "disbelief", "joke", "tease",
-  "observation", "ask_streamer", "ask_chat", "reply_to_viewer", "agree", "disagree", "callback",
-  "emote_reaction", "topic_change", "request", "other",
-]);
-
-const ENERGY_BRIEF: Record<string, string> = {
-  quiet: "only a couple of people are talking, so this is a conversation rather than a crowd; messages get read and replied to",
-  steady: "a normal conversational pace",
-  busy: "moving fast; a few words at most gets read",
-  chaotic: "a wall of messages; one or two words, an emote, or nothing",
-};
+interface Epoch {
+  sessionId: string | null;
+  turns: number;
+  contextTokens: number;
+  resets: number;
+  /** The next request must open with a snapshot. */
+  needsSnapshot: boolean;
+}
 
 export class BotManager {
   private room: Room;
   private stream: StreamState;
-  private tickTimer: NodeJS.Timeout | null = null;
+  private buffer = new CandidateBuffer();
   private isRunning = false;
-  private turnInFlight = false;
+
+  // --- loops ---
+  private roomTimer: NodeJS.Timeout | null = null;
+  private generationTimer: NodeJS.Timeout | null = null;
+  private sendTimer: NodeJS.Timeout | null = null;
+  private roomPassInFlight = false;
+  private lastRoomPollAt = 0;
+  private lastPrunedAt = 0;
+  private lastPrunedShape = "";
+  private roomChangedAt = 0;
 
   private ownLogins = new Set<string>();
   private slotLogins = new Map<number, string>();
   private sendableSlots = new Set<number>();
 
+  // --- cadence ---
+  /** When the send loop should next *attempt* a send. */
+  private nextSendAt = 0;
+  /** When the next message should *land*. The interval the operator set. */
+  private sendTargetAt = 0;
+  private dispatchInFlight = false;
   private lastSentAt: number | null = null;
-  private nextEligibleAt = 0;
-  private slotNextAt = new Map<number, number>();
-  private slotMisses = new Map<number, number>();
-  /** When each slot sent, newest last, trimmed to the rate window. */
-  private slotSendLog = new Map<number, number[]>();
-  private inFlight = new Set<number>();
-  private consecutiveMisses = 0;
-  private turnDurations: number[] = [];
-  private lastBlockReason: string | null = null;
-  private recentPosts: { slot: number; text: string }[] = [];
-  private relationStep = 0;
-  private closeQuota = 2;
-  /** The event a burst turn was spent on, so one spike buys one burst. */
-  private burstSpentOnEvent: number | null = null;
+  private lastDispatchStartedAt: number | null = null;
+  private holds: Record<string, number> = {};
+  private lastHold: string | null = null;
+  private lastHoldKind: HoldKind | null = null;
+  private lastHoldLoggedAt = 0;
+  /** When the send clock first found the buffer empty in the current episode. */
+  private starvingSince: number | null = null;
 
+  // --- generation ---
+  private generationInFlight = false;
+  private lastGenerationAt = 0;
+  private lastGenerationFailedAt = 0;
+  private lastGenerationHold: string | null = null;
+  private lastAvoidance: Avoidance = NO_AVOIDANCE;
+  /** The derived room view, recomputed when the room changes rather than on a clock. */
+  private assessment: RoomAssessment | null = null;
+  private assessedAt = 0;
+  private assessedShape = "";
+  private modelSeenSeq = 0;
+  private epoch: Epoch = { sessionId: null, turns: 0, contextTokens: 0, resets: 0, needsSnapshot: true };
+
+  // --- accounts ---
+  private availability = new Map<number, Availability>();
+  private probeCursor = 0;
+  private slotSendLog = new Map<number, number[]>();
+  private quarantineUntil = new Map<number, number>();
+
+  // --- counters ---
   private sent = 0;
   private blocked = 0;
-  private skipped = 0;
-  private quiet = 0;
-  private cheapSkips = 0;
+  private dropped = 0;
+  private integrityErrors = 0;
   private modelCalls = 0;
   private lastMessage: string | null = null;
   private lastError: string | null = null;
+  private lastBlockReason: string | null = null;
   private decisions: BotDecision[] = [];
-  private lastOpportunity: Opportunity | null = null;
+  private allDecisions: BotDecision[] = [];
+  private recentPosts: { slot: number; text: string }[] = [];
   private lastMetaAt = 0;
   private metaInFlight = false;
+  /** When auto mode started, for the per-minute rates. */
+  private startedAt = 0;
 
   private knowledge = new KnowledgeBase();
   private profiles = new ProfileLibrary();
@@ -171,23 +294,20 @@ export class BotManager {
   private memories = new Map<string, PersonaMemory>();
 
   constructor(
-    private views: ViewManager,
+    private views: ChatViews,
     private store: Store,
-    private claude: CommentSource,
+    private provider: BatchSource,
     private readonly onChange: () => void,
   ) {
     const channel = store.channel.trim().toLowerCase();
     this.room = new Room(channel);
     this.stream = new StreamState(channel);
-    this.recorder = new SessionRecorder(
-      join(this.userDataDirectory(), "sessions"),
-      this.store.recordSessions ?? false,
-    );
+    this.knowledge.setChannel(channel);
+    this.recorder = new SessionRecorder(join(this.userDataDirectory(), "sessions"), this.store.recordSessions ?? false);
   }
 
   private userDataDirectory(): string {
     try {
-      // Lazily required so the offline harness can run without Electron.
       const electron = require("electron") as { app?: { getPath(name: string): string } };
       return electron.app?.getPath("userData") ?? join(process.cwd(), ".tim");
     } catch {
@@ -197,33 +317,99 @@ export class BotManager {
 
   // --- lifecycle ---------------------------------------------------------------------
 
-  public start() {
+  /**
+   * @param options.manualTicks Do not schedule the loops; the caller drives
+   *                            `tick()` itself (the replay harness).
+   */
+  public start(options: { manualTicks?: boolean } = {}): void {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.startedAt = Date.now();
     const channel = this.store.channel.trim().toLowerCase();
     this.room = new Room(channel);
     this.stream = new StreamState(channel);
+    this.knowledge.setChannel(channel);
     this.loadEmotes(channel);
-    this.nextEligibleAt = 0;
+    this.buffer = new CandidateBuffer();
+    this.nextSendAt = 0;
+    this.sendTargetAt = 0;
+    this.starvingSince = null;
+    this.lastRoomPollAt = 0;
+    this.lastPrunedAt = 0;
+    this.lastPrunedShape = "";
+    this.assessment = null;
+    this.assessedShape = "";
+    this.lastAvoidance = NO_AVOIDANCE;
+    this.lastGenerationHold = null;
     this.lastMetaAt = 0;
-    this.burstSpentOnEvent = null;
+    this.modelSeenSeq = 0;
+    this.epoch = { sessionId: null, turns: 0, contextTokens: 0, resets: 0, needsSnapshot: true };
+    this.availability.clear();
+    this.quarantineUntil.clear();
+    this.holds = {};
+    this.lastHold = null;
+    this.lastHoldKind = null;
     this.moods.clear();
     this.memories.clear();
+    this.metrics = new Metrics();
     this.recorder.setEnabled(this.store.recordSessions ?? false);
     this.recorder.open(channel);
     this.attachTranscript();
-    this.seedSlotSchedule();
-    this.scheduleTick();
+    if (!options.manualTicks) {
+      this.scheduleRoomLoop();
+      this.scheduleGenerationLoop();
+      this.scheduleSendLoop();
+    }
   }
 
-  public stop() {
+  public stop(): void {
     this.isRunning = false;
-    if (this.tickTimer) {
-      clearTimeout(this.tickTimer);
-      this.tickTimer = null;
+    for (const timer of [this.roomTimer, this.generationTimer, this.sendTimer]) {
+      if (timer) clearTimeout(timer);
     }
+    this.roomTimer = null;
+    this.generationTimer = null;
+    this.sendTimer = null;
     this.stream.stop();
     this.saveEmotes(this.store.channel.trim().toLowerCase());
+  }
+
+  /** Settings changed. Re-reads what applies live; restarts on a channel change. */
+  public refresh(): void {
+    const channel = this.store.channel.trim().toLowerCase();
+    const changed = this.room && this.stream.metadata().channel !== channel;
+    if (this.store.autoModeEnabled) {
+      if (!this.isRunning) this.start();
+      else if (changed) {
+        this.stop();
+        this.start();
+      }
+    } else if (this.isRunning) {
+      this.stop();
+    }
+    this.onChange();
+  }
+
+  public setCadenceMode(_mode: CadenceMode): void {
+    // Read live from the store by each loop; nothing to reschedule. Switching
+    // into strict should not make the operator wait out an adaptive hold, so
+    // the send clock is brought forward and any hold is dropped.
+    this.nextSendAt = Math.min(this.nextSendAt, Date.now());
+    this.lastHold = null;
+    this.lastHoldKind = null;
+    this.onChange();
+  }
+
+  public setAccounts(accounts: { slot: number; login: string | null }[]): void {
+    this.ownLogins = new Set(
+      accounts.map((a) => a.login).filter((login): login is string => login !== null).map((login) => login.toLowerCase()),
+    );
+    this.slotLogins = new Map(accounts.filter((a) => a.login !== null).map((a) => [a.slot, a.login as string]));
+    this.sendableSlots = new Set(accounts.filter((a) => a.login !== null).map((a) => a.slot));
+  }
+
+  public activeChatters(): number {
+    return this.room.activeChatters(ACTIVITY_WINDOW_MS);
   }
 
   private attachTranscript(): void {
@@ -233,7 +419,6 @@ export class BotManager {
       return;
     }
     const inner = new FileTailTranscript(file);
-    // A spoken line is an event for the room as well as a fact source.
     this.stream.attachTranscript({
       describe: () => inner.describe(),
       stop: () => inner.stop(),
@@ -250,15 +435,12 @@ export class BotManager {
     return join(this.userDataDirectory(), `emotes-${channel.replace(/[^a-z0-9_]/gi, "_")}.json`);
   }
 
-  /** Emotes seen in a previous session are seeded, and revalidated by being seen again. */
   private loadEmotes(channel: string): void {
     try {
       const file = this.emoteFile(channel);
       if (!existsSync(file)) return;
       const parsed = JSON.parse(readFileSync(file, "utf8")) as { code: string; count: number; lastSeenAt: number }[];
-      if (Array.isArray(parsed)) {
-        this.room.seedEmotes(parsed.filter((e) => typeof e.code === "string").slice(0, 60));
-      }
+      if (Array.isArray(parsed)) this.room.seedEmotes(parsed.filter((e) => typeof e.code === "string").slice(0, 60));
     } catch {
       // Cache is optional.
     }
@@ -276,75 +458,8 @@ export class BotManager {
     }
   }
 
-  private seedSlotSchedule(): void {
-    const slots = this.store.slots;
-    const min = Math.max(1, this.store.minInterval) * 1000;
-    const max = Math.max(min, this.store.maxInterval * 1000);
-    const window = min + (max - min) / 2;
-    this.slotNextAt.clear();
-    this.slotMisses.clear();
-    slots.forEach((slot, index) => {
-      this.slotNextAt.set(slot, Date.now() + (slots.length > 0 ? (index / slots.length) * window : 0));
-    });
-  }
-
-  private tickDelay(): number {
-    if (this.store.perAccountIntervals) return PER_ACCOUNT_TICK_MS;
-    const third = (Math.max(1, this.store.minInterval) * 1000) / 3;
-    return Math.min(TICK_CEILING_MS, Math.max(TICK_FLOOR_MS, third));
-  }
-
-  private scheduleTick(): void {
-    if (!this.isRunning) return;
-    this.tickTimer = setTimeout(() => {
-      void this.tick().finally(() => this.scheduleTick());
-    }, this.tickDelay());
-  }
-
-  public rescheduleForMode(): void {
-    if (!this.isRunning) return;
-    if (this.store.perAccountIntervals) this.seedSlotSchedule();
-    else this.nextEligibleAt = Date.now();
-    this.onChange();
-  }
-
-  public refresh() {
-    const channel = this.store.channel.trim().toLowerCase();
-    this.room.setBroadcaster(channel);
-    this.stream.setChannel(channel);
-    if (this.isRunning && this.store.perAccountIntervals) {
-      const min = Math.max(1, this.store.minInterval) * 1000;
-      for (const slot of this.store.slots) {
-        if (!this.slotNextAt.has(slot)) this.slotNextAt.set(slot, Date.now() + Math.random() * min);
-      }
-    }
-    if (this.store.autoModeEnabled) {
-      if (!this.isRunning) this.start();
-    } else if (this.isRunning) {
-      this.stop();
-    }
-  }
-
-  public setAccounts(accounts: { slot: number; login: string | null }[]): void {
-    this.ownLogins = new Set(
-      accounts
-        .map((account) => account.login)
-        .filter((login): login is string => login !== null)
-        .map((login) => login.toLowerCase()),
-    );
-    this.slotLogins = new Map(
-      accounts.filter((account) => account.login !== null).map((account) => [account.slot, account.login as string]),
-    );
-    this.sendableSlots = new Set(accounts.filter((account) => account.login !== null).map((account) => account.slot));
-  }
-
-  public activeChatters(): number {
-    return this.room.activeChatters(ACTIVITY_WINDOW_MS);
-  }
-
   // --- identity ----------------------------------------------------------------------
 
-  /** The persona for a slot, keyed by its login when one is known. */
   private personaForSlot(slot: number): Persona {
     return personaFor(this.slotLogins.get(slot) ?? null, slot);
   }
@@ -371,7 +486,141 @@ export class BotManager {
   // --- status ------------------------------------------------------------------------
 
   private activeProfile(): ActiveProfile {
-    return this.profiles.select(this.stream.metadata().category, this.room.energy());
+    return this.profiles.select(this.stream.metadata().category, this.room.energy(), this.store.channel);
+  }
+
+  private intervalMs(): { min: number; max: number } {
+    const min = Math.max(1, this.store.minInterval) * 1000;
+    return { min, max: Math.max(min, this.store.maxInterval * 1000) };
+  }
+
+  private cadenceStatus(): CadenceStatus {
+    const { min, max } = this.intervalMs();
+    const totals = this.metrics.totals();
+    const gaps = totals.gaps;
+    const band = this.metrics.gapsInBand(min, max);
+    return {
+      mode: this.store.cadenceMode,
+      minMs: min,
+      maxMs: max,
+      /** When the loop next tries. */
+      nextSendAt: this.isRunning ? this.nextSendAt : null,
+      /** When the next message should land. */
+      sendTargetAt: this.isRunning && this.sendTargetAt > 0 ? this.sendTargetAt : null,
+      dispatchLeadMs: this.dispatchLeadMs(),
+      attempts: totals.sendAttempts,
+      lastGapMs: gaps.last,
+      meanGapMs: gaps.mean,
+      gapP50Ms: gaps.p50,
+      gapP90Ms: gaps.p90,
+      gapsInBand: band.total === 0 ? null : Number((band.inside / band.total).toFixed(3)),
+      lastHold: this.lastHold,
+      lastHoldKind: this.lastHoldKind,
+      holds: { ...this.holds },
+      blockedBy: totals.blockedBy,
+      semanticHolds: totals.semanticHolds,
+      semanticHoldsBy: totals.semanticHoldsBy,
+      strictReroutes: totals.strictReroutes,
+    };
+  }
+
+  /**
+   * What the room is doing, kept strictly apart from what the send clock is
+   * doing. A saturated beat is a fact about the room; in strict cadence it
+   * changes the plan and the panel says so, rather than reporting it as
+   * though auto mode had stopped.
+   */
+  private roomDiagnostics(): RoomDiagnostics {
+    const now = Date.now();
+    const assessment = this.roomAssessment(now);
+    const state = this.room.state(now);
+    const semantics = assessment.semantics;
+    const note = semantics.roomDead
+      ? "nobody in chat"
+      : semantics.beatSaturated
+        ? "current beat saturated"
+        : semantics.topicSaturated && semantics.leadingTopic
+          ? `topic "${semantics.leadingTopic}" covered`
+          : semantics.weDominate
+            ? `our accounts are ${Math.round(semantics.ourShare * 100)}% of recent chat`
+            : semantics.nothingNew
+              ? "nothing new since our last message"
+              : assessment.reasons.length > 0
+                ? assessment.reasons.join(", ")
+                : `${state.energy}, ${state.phase}`;
+    // Strict cadence answers a saturated room by re-aiming the batch; adaptive
+    // answers it with silence. The panel names whichever is happening.
+    const action =
+      this.store.cadenceMode === "strict"
+        ? describeAvoidance(assessment.avoid)
+        : assessment.hold !== null
+          ? "holding"
+          : null;
+    const totals = this.metrics.totals();
+    const elapsedMin = this.startedAt === 0 ? 0 : (now - this.startedAt) / 60_000;
+    return {
+      energy: state.energy,
+      phase: state.phase,
+      note,
+      action,
+      active: assessment.active,
+      beatSaturated: semantics.beatSaturated,
+      topicSaturated: semantics.topicSaturated,
+      weDominate: semantics.weDominate,
+      leadingTopic: semantics.leadingTopic,
+      ourShare: Number(semantics.ourShare.toFixed(2)),
+      topics: state.topics,
+      updates: totals.roomUpdates,
+      linesIngested: totals.roomLines,
+      updatesPerMinute: elapsedMin <= 0 ? null : Number((totals.roomUpdates / elapsedMin).toFixed(1)),
+      lastUpdateAt: this.roomChangedAt || null,
+      pollMs: ROOM_POLL_MS,
+    };
+  }
+
+  private generationStatus(): GenerationStatus {
+    const t = this.metrics.totals();
+    const now = Date.now();
+    const valid = this.buffer.all().filter((c) => c.expiresAt > now).length;
+    const promptTokens = t.tokens.input + t.tokens.cacheWrite + t.tokens.cacheRead;
+    return {
+      calls: t.modelCalls,
+      failures: t.failedCalls,
+      candidatesGenerated: t.candidates,
+      candidatesValid: t.validCandidates,
+      candidatesSent: t.sent,
+      candidatesInvalidated: t.invalidated,
+      invalidatedBy: t.invalidatedBy,
+      queueDepth: this.buffer.size(),
+      queueValid: valid,
+      refillDepth: this.refillDepth(),
+      refillInFlight: this.generationInFlight,
+      refills: t.refills,
+      refillsBy: t.refillsBy,
+      refillHold: this.lastGenerationHold,
+      callsPerMinute: this.startedAt === 0 || now <= this.startedAt ? null : Number((t.modelCalls / ((now - this.startedAt) / 60_000)).toFixed(2)),
+      starvation: t.starvation,
+      starvationMs: t.starvationMs,
+      starvationMaxMs: t.starvationMaxMs,
+      starvingForMs: this.starvingSince === null ? null : now - this.starvingSince,
+      lastBatchAt: t.lastBatch?.at ?? null,
+      lastBatchPlans: t.lastBatch?.plans ?? 0,
+      lastBatchCandidates: t.lastBatch?.candidates ?? 0,
+      lastLatencyMs: t.lastLatencyMs,
+      latencyP50Ms: t.latencyP50Ms,
+      latencyP95Ms: t.latencyP95Ms,
+      candidateAgeAtSendMs: t.candidateAgeAtSendMs,
+      epoch: {
+        turns: this.epoch.turns,
+        contextTokens: this.epoch.contextTokens,
+        resets: this.epoch.resets,
+        persistent: this.provider.supportsSessions?.() === true,
+      },
+      tokens: t.tokens,
+      callsPerSent: t.sent === 0 ? null : Number((t.modelCalls / t.sent).toFixed(2)),
+      costPerSent: t.sent === 0 || t.tokens.costUsd === null ? null : Number((t.tokens.costUsd / t.sent).toFixed(4)),
+      tokensPerSent: t.sent === 0 ? null : Math.round(promptTokens / t.sent),
+    };
   }
 
   public getStatus(): BotStatus {
@@ -388,10 +637,12 @@ export class BotManager {
       sendableSlots: sendable,
       sent: this.sent,
       blocked: this.blocked,
-      skippedRepeats: this.skipped,
-      stayedQuiet: this.quiet,
-      cheapSkips: this.cheapSkips,
+      dropped: this.dropped,
+      integrityErrors: this.integrityErrors,
       modelCalls: this.modelCalls,
+      generation: this.generationStatus(),
+      cadence: this.cadenceStatus(),
+      room: this.roomDiagnostics(),
       knowledge: this.knowledgeSummary(),
       lastSentAt: this.lastSentAt,
       lastMessage: this.lastMessage,
@@ -411,7 +662,6 @@ export class BotManager {
         emotes: this.room.observedEmotes().length,
         recording: this.recorder.currentFile(),
       },
-      opportunity: this.lastOpportunity,
       realised: this.metrics.report(profile),
     };
   }
@@ -421,8 +671,7 @@ export class BotManager {
     if (!status.ok) return "Knowledge base not found — using built-in rules only.";
     const vocabulary = this.knowledge.getVocabulary();
     const parts = [
-      `${status.profile} profile`,
-      `${status.loaded.length} files`,
+      `runtime core${status.community ? ` + ${status.community.replace(/\\/g, "/")}` : ""}`,
       `~${status.approxTokens.toLocaleString()} system tokens`,
       `${status.lexiconEntries} lexicon entries`,
       `${vocabulary.excluded.length} excluded terms`,
@@ -431,13 +680,21 @@ export class BotManager {
     return parts.join(", ");
   }
 
+  /**
+   * Why nothing is going out — and only ever when nothing is going out.
+   *
+   * A semantic finding is never phrased as though auto mode had stopped. In
+   * strict cadence it is not a hold at all: it changed the batch, upstream,
+   * and the panel reports it under Room. In adaptive it is labelled as the
+   * deliberate choice it is.
+   */
   private holdReason(): string | null {
     if (!this.store.autoModeEnabled) return "Auto Mode is off.";
     if (this.store.slots.length === 0) return "No account slots are set up.";
     const sendable = this.store.slots.filter((slot) => this.sendableSlots.has(slot));
     if (sendable.length === 0) return "No slot is signed in to Twitch — sign in from the account banner.";
-    if (this.claude.isRateLimited()) {
-      return this.claude.holdReason?.() ?? "Claude usage limit reached; waiting for the reset.";
+    if (this.provider.isRateLimited() && this.validCandidates(Date.now()) === 0) {
+      return this.provider.holdReason?.() ?? "Claude usage limit reached; waiting for the reset.";
     }
     const names = this.room.activeChatterNames(ACTIVITY_WINDOW_MS);
     if (names.length < this.store.minChatters) {
@@ -446,18 +703,18 @@ export class BotManager {
     }
     if (this.room.size === 0) return "No chat messages read yet.";
     if (this.lastBlockReason) return "Waiting on Twitch — " + this.lastBlockReason + ".";
+    if (this.lastHoldKind === "semantic" && this.lastHold) return "Adaptive hold — " + this.lastHold + ".";
+    if (this.lastHoldKind === "starved" && this.starvingSince !== null) return "Waiting for candidates.";
+    if (this.lastHoldKind === "account" && this.lastHold) return this.lastHold[0]!.toUpperCase() + this.lastHold.slice(1) + ".";
     return null;
   }
-
-  /** Every decision this session, for offline analysis. Bounded. */
-  private allDecisions: BotDecision[] = [];
 
   private log(decision: BotDecision): void {
     this.decisions.push(decision);
     if (this.decisions.length > DECISION_LOG_LIMIT) this.decisions = this.decisions.slice(-DECISION_LOG_LIMIT);
     this.allDecisions.push(decision);
     if (this.allDecisions.length > 5000) this.allDecisions = this.allDecisions.slice(-5000);
-    if (decision.outcome !== "sent") {
+    if (decision.outcome !== "sent" && decision.outcome !== "batch") {
       this.recorder.write({ kind: "decision", t: decision.at, outcome: decision.outcome, reason: decision.reason, candidate: decision.candidate });
     }
     if (DEBUG) {
@@ -465,55 +722,163 @@ export class BotManager {
       if (decision.slot !== null) parts.push(`slot ${decision.slot}`);
       if (decision.intent) parts.push(`intent ${decision.intent}`);
       if (decision.candidate) parts.push(`"${decision.candidate}"`);
-      if (decision.duplicateScore !== null) parts.push(`dup ${decision.duplicateScore.toFixed(2)}`);
-      if (decision.promptTokens !== null) parts.push(`${decision.promptTokens} tok`);
       parts.push(`— ${decision.reason}`);
       console.log(parts.join(" | "));
     }
     this.onChange();
   }
 
-  private skip(reason: string, calledModel = false): void {
-    if (!calledModel) {
-      this.cheapSkips += 1;
-      this.metrics.recordCheapSkip();
+  private note(outcome: BotDecision["outcome"], reason: string, slot: number | null = null, candidate: string | null = null, intent: string | null = null, score: number | null = null): void {
+    this.log({ at: Date.now(), outcome, slot, reason, intent, candidate, duplicateScore: score, promptTokens: null, calledModel: false });
+  }
+
+  /** Every decision this session, for offline analysis. */
+  public decisionLog(): BotDecision[] {
+    return [...this.allDecisions];
+  }
+
+  public metricsTotals() {
+    return this.metrics.totals();
+  }
+
+  // --- the loops -----------------------------------------------------------------------------
+
+  /**
+   * The room loop. Reschedules itself only once a pass has finished, so a slow
+   * `readChat` — it executes script inside a Twitch renderer — delays the next
+   * look at chat and nothing else. The send clock is a different timer and
+   * does not know this pass exists.
+   */
+  private scheduleRoomLoop(): void {
+    if (!this.isRunning) return;
+    this.roomTimer = setTimeout(() => {
+      void this.roomPass().finally(() => this.scheduleRoomLoop());
+    }, ROOM_POLL_MS);
+  }
+
+  /**
+   * The generation loop's heartbeat. Refills are normally triggered by the
+   * events that can make one necessary — a new line, a send, a batch landing —
+   * and this only catches the cases none of those cover (a candidate ageing
+   * out of the buffer with the room completely still).
+   */
+  private scheduleGenerationLoop(): void {
+    if (!this.isRunning) return;
+    this.generationTimer = setTimeout(() => {
+      this.generationPass("heartbeat");
+      this.scheduleGenerationLoop();
+    }, GENERATION_TICK_MS);
+  }
+
+  /**
+   * The send loop. Sleeps until the next send is due rather than polling a
+   * fixed grid, so the realised gap is the configured gap and not the
+   * configured gap rounded up to a tick.
+   */
+  private scheduleSendLoop(): void {
+    if (!this.isRunning) return;
+    const wait = Math.max(SEND_TICK_MIN_MS, Math.min(SEND_TICK_MAX_MS, this.nextSendAt - Date.now()));
+    this.sendTimer = setTimeout(() => {
+      try {
+        this.sendPass();
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+      }
+      this.scheduleSendLoop();
+    }, wait);
+  }
+
+  /**
+   * One pass of every loop, in order. Public so the offline harness can drive
+   * the pipeline on a virtual clock; each loop still applies its own cadence,
+   * so a harness ticking at 20 ms gets a 20 ms send clock and a 250 ms room
+   * poll, exactly as the live app does.
+   */
+  public async tick(): Promise<void> {
+    if (!this.isRunning) return;
+    try {
+      await this.roomPass();
+      this.generationPass("heartbeat");
+      this.sendPass();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
     }
-    this.log({
-      at: Date.now(),
-      outcome: "silence",
-      slot: null,
-      reason,
-      intent: null,
-      candidate: null,
-      duplicateScore: null,
-      promptTokens: null,
-      calledModel,
+  }
+
+  // --- loop A: room and events ----------------------------------------------------------------
+
+  /**
+   * Keep the application's understanding of chat fresh. Ingest, verify our own
+   * echoes, refresh the derived view, re-judge the buffer. Local and cheap:
+   * this pass never calls the model, and the derived view is only recomputed
+   * when the room's shape actually changed.
+   */
+  private async roomPass(): Promise<void> {
+    if (!this.isRunning || this.roomPassInFlight) return;
+    const now = Date.now();
+    if (now - this.lastRoomPollAt < ROOM_POLL_MS) {
+      // Called faster than the poll floor (a fine-grained harness tick, or a
+      // send loop asking for a fresh view). Refresh what is free; do not
+      // scrape a DOM that cannot have changed meaningfully.
+      this.refreshRoomView(now);
+      return;
+    }
+    this.roomPassInFlight = true;
+    this.lastRoomPollAt = now;
+    try {
+      const added = await this.pollChat();
+      this.maybeRefreshMeta();
+      await this.probeAvailability();
+      const after = Date.now();
+      if (added > 0) {
+        this.metrics.recordRoomUpdate(added);
+        this.roomChangedAt = after;
+      }
+      this.refreshRoomView(after);
+      // Event-driven: new chat is the reason a buffered candidate may have
+      // gone stale and the reason a refill may now be worth making.
+      if (added > 0) this.generationPass("room-event");
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.roomPassInFlight = false;
+    }
+  }
+
+  /** Re-derive the room's semantics and re-judge the buffer, if either is stale. */
+  private refreshRoomView(now: number): void {
+    this.roomAssessment(now);
+    this.pruneBuffer(now);
+  }
+
+  /**
+   * How the room reads. Recomputed when the room's shape changes or the view
+   * ages out, not on every call: the send loop asks several times a second.
+   */
+  private roomAssessment(now = Date.now()): RoomAssessment {
+    const shape = `${this.room.cursor}:${this.room.decisiveVersion}:${this.stream.groundingVersion}:${this.lastSentAt ?? 0}`;
+    if (this.assessment && this.assessedShape === shape && now - this.assessedAt < ROOM_VIEW_TTL_MS) return this.assessment;
+    this.assessment = assessRoom({
+      room: this.room,
+      stream: this.stream,
+      lastSentAt: this.lastSentAt,
+      intervalMs: this.intervalMs().min,
+      now,
     });
+    this.assessedShape = shape;
+    this.assessedAt = now;
+    this.lastAvoidance = this.assessment.avoid;
+    return this.assessment;
   }
 
-  /** Walks close -> close (-> close) -> moderate -> loose, then starts over. */
-  private nextRelation(): Relation {
-    if (this.relationStep < this.closeQuota) {
-      this.relationStep += 1;
-      return "close";
-    }
-    if (this.relationStep === this.closeQuota) {
-      this.relationStep += 1;
-      return "moderate";
-    }
-    this.relationStep = 0;
-    this.closeQuota = 2 + Math.floor(Math.random() * 2);
-    return "loose";
-  }
+  // --- ingest -----------------------------------------------------------------------------------
 
-  // --- input -----------------------------------------------------------------------------
-
-  /** Reads the live chat DOM into the shared room and forwards new lines. */
   private async pollChat(): Promise<number> {
-    const rows = await this.views.readChat(30);
+    const rows = await this.views.readChat(40);
     if (rows.length === 0) return 0;
     const added = this.room.ingestDetailed(rows, this.ownLogins);
     for (const line of added) this.absorb(line);
+    for (const event of this.room.drainIntegrityEvents()) this.handleIntegrity(event);
     return added.length;
   }
 
@@ -522,14 +887,16 @@ export class BotManager {
     this.recorder.write({
       kind: "chat",
       t: line.at,
+      id: line.id,
       author: line.author,
+      login: line.login,
       text: line.text,
       role: line.speaker,
       ours: line.speaker === "us",
+      historical: line.isHistorical,
       emotes: line.emotes,
     });
     if (line.speaker === "viewer") {
-      // A mention of one of our accounts is remembered by that account.
       for (const match of line.text.matchAll(/@([A-Za-z0-9_]{3,25})/g)) {
         const login = (match[1] ?? "").toLowerCase();
         if (this.ownLogins.has(login)) this.memoryFor(login).mentionedBy = { who: line.author, at: line.at };
@@ -537,7 +904,29 @@ export class BotManager {
     }
   }
 
-  /** Re-reads title/category/liveness now and then. Never awaited by a turn. */
+  /**
+   * What the room found when one of our own logins produced a line. A
+   * mismatch is a send-integrity failure: the account is quarantined, its
+   * composer reset, and the line is never counted as a success.
+   */
+  private handleIntegrity(event: IntegrityEvent): void {
+    if (event.kind === "verified") return;
+    if (event.kind === "unclaimed") {
+      this.recorder.write({ kind: "integrity", t: event.at, outcome: "unclaimed", login: event.login, expected: null, actual: event.actual, messageId: event.messageId });
+      return;
+    }
+    this.integrityErrors += 1;
+    const slot = event.slot ?? [...this.slotLogins.entries()].find(([, login]) => login.toLowerCase() === event.login)?.[0] ?? null;
+    if (slot !== null) {
+      this.quarantineUntil.set(slot, Date.now() + INTEGRITY_QUARANTINE_MS);
+      this.availability.set(slot, { ready: false, reason: "composer reset after a send-integrity error", checkedAt: Date.now(), cooldownUntil: Date.now() + INTEGRITY_QUARANTINE_MS });
+      this.views.resetComposer?.(slot);
+    }
+    this.lastError = `send integrity: ${event.login} posted "${event.actual.slice(0, 60)}" instead of "${(event.expected ?? "").slice(0, 60)}"`;
+    this.recorder.write({ kind: "integrity", t: event.at, outcome: "mismatch", login: event.login, expected: event.expected, actual: event.actual, messageId: event.messageId });
+    this.note("integrity", this.lastError, slot, event.actual);
+  }
+
   private maybeRefreshMeta(): void {
     const now = Date.now();
     if (this.metaInFlight || now - this.lastMetaAt < META_REFRESH_MS) return;
@@ -563,115 +952,52 @@ export class BotManager {
       });
   }
 
-  // --- selection ---------------------------------------------------------------------------
+  // --- accounts ------------------------------------------------------------------------------------
 
-  private eligible(): Persona[] {
+  /**
+   * Keeps every sendable slot's readiness fresh without the dispatch path
+   * ever waiting on a page.
+   *
+   * A slot with no reading at all cannot be picked, so all of those are
+   * probed together on the pass that finds them — in parallel, since the
+   * views are independent. One slot per pass was enough while the pass ran
+   * every 250 ms; behind a 1.2 s chat scrape it left the last of nine
+   * accounts unprobed for eleven seconds, and the send clock spent that time
+   * reporting that no account could send. After the first pass this settles
+   * back to one refresh per pass, round robin.
+   */
+  private async probeAvailability(): Promise<void> {
+    const slots = this.store.slots.filter((slot) => this.sendableSlots.has(slot));
+    if (slots.length === 0) return;
     const now = Date.now();
-    const sendable = this.store.slots.filter((slot) => this.sendableSlots.has(slot));
-    const spacing = Math.max(1, this.store.minInterval) * 1000 * Math.max(1, sendable.length - 1);
-    const ready = sendable.filter((slot) => {
-      const last = this.room.lastSpokeAt(slot);
-      return last === null || now - last >= spacing;
-    });
-    if (ready.length > 0) return ready.map((slot) => this.personaForSlot(slot));
-    const fallback = [...sendable].sort(
-      (a, b) => (this.room.lastSpokeAt(a) ?? 0) - (this.room.lastSpokeAt(b) ?? 0),
-    );
-    return fallback.length > 0 ? [this.personaForSlot(fallback[0] as number)] : [];
-  }
 
-  /** Weighted pick, biased by how talkative the persona is and how long they have been quiet. */
-  private select(candidates: Persona[]): Persona | null {
-    if (candidates.length === 0) return null;
-    const now = Date.now();
-    const weights = candidates.map((persona) => {
-      const last = this.room.lastSpokeAt(persona.slot);
-      const idle = last === null ? 5 : Math.min(5, (now - last) / 60_000);
-      const mentioned = this.room.mentionedRecently(persona.identity, 2 * 60_000, now) ? 2 : 1;
-      return (persona.talkFrequency + 0.2) * (1 + idle) * mentioned;
-    });
-    const total = weights.reduce((sum, weight) => sum + weight, 0);
-    let roll = Math.random() * total;
-    for (let i = 0; i < candidates.length; i += 1) {
-      roll -= weights[i] ?? 0;
-      if (roll <= 0) return candidates[i] ?? null;
-    }
-    return candidates[candidates.length - 1] ?? null;
-  }
+    const probe = async (slot: number): Promise<void> => {
+      const gate = await this.views.sendGate(slot, 0);
+      this.availability.set(slot, {
+        ready: gate.ready,
+        reason: gate.reason ?? null,
+        checkedAt: Date.now(),
+        cooldownUntil: gate.cooldownSeconds ? Date.now() + gate.cooldownSeconds * 1000 : 0,
+      });
+    };
 
-  // --- ticks ---------------------------------------------------------------------------------
-
-  private async tick(): Promise<void> {
-    if (!this.isRunning) return;
-    if (this.store.perAccountIntervals) {
-      this.tickPerAccount();
+    const unknown = slots.filter((slot) => !this.availability.has(slot));
+    if (unknown.length > 0) {
+      await Promise.all(unknown.slice(0, MAX_PARALLEL_PROBES).map(probe));
       return;
     }
-    if (this.turnInFlight) return;
-    this.turnInFlight = true;
-    try {
-      await this.runTurn(null);
-    } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
-    } finally {
-      this.turnInFlight = false;
+
+    for (let i = 0; i < slots.length; i += 1) {
+      const slot = slots[(this.probeCursor + i) % slots.length] as number;
+      const known = this.availability.get(slot);
+      if (known && now - known.checkedAt < AVAILABILITY_TTL_MS) continue;
+      if (known && known.cooldownUntil > now) continue;
+      this.probeCursor = (this.probeCursor + i + 1) % slots.length;
+      await probe(slot);
+      return;
     }
   }
 
-  /**
-   * Per-account timers, one generation at a time.
-   *
-   * Each account keeps its own clock, but generation is serialised through
-   * the shared room: several agents independently reasoning about the same
-   * moment is the failure this whole design exists to prevent, and running
-   * three prompts in parallel reintroduced it through concurrency. A spike
-   * allows a second, reflex-only turn, still coordinated through the room.
-   */
-  private tickPerAccount(): void {
-    const now = Date.now();
-    const capacity = this.concurrency(now) - this.inFlight.size;
-    if (capacity <= 0) return;
-
-    const due = this.store.slots.filter(
-      (slot) =>
-        this.sendableSlots.has(slot) &&
-        !this.inFlight.has(slot) &&
-        !this.overBudget(slot, now) &&
-        (this.slotNextAt.get(slot) ?? 0) <= now,
-    );
-    if (due.length === 0) return;
-    due.sort((a, b) => (this.slotNextAt.get(a) ?? 0) - (this.slotNextAt.get(b) ?? 0));
-
-    for (const slot of due.slice(0, capacity)) {
-      this.inFlight.add(slot);
-      void this.runTurn(slot)
-        .catch((err) => {
-          this.lastError = err instanceof Error ? err.message : String(err);
-        })
-        .finally(() => {
-          this.inFlight.delete(slot);
-        });
-    }
-  }
-
-  /**
-   * How many generations may be in flight at once.
-   *
-   * One, because several agents reasoning about the same moment in parallel is
-   * the failure this design exists to prevent. Two once the operator asks for a
-   * room faster than a single serialised turn can produce — a turn costs a
-   * generation plus a send, so at a sub-3s interval with a real fleet the
-   * setting is otherwise unreachable no matter what it says. A spike still buys
-   * one more on top.
-   */
-  private concurrency(now: number): number {
-    const fast = Math.max(1, this.store.minInterval) * 1000 < FAST_INTERVAL_MS;
-    const fleet = this.store.slots.filter((slot) => this.sendableSlots.has(slot)).length;
-    const base = fast && fleet >= 4 ? 2 : 1;
-    return this.room.reaction(now).phase === "spike" ? base + 1 : base;
-  }
-
-  /** Whether this account has used its share of Twitch's rate limit. */
   private overBudget(slot: number, now: number): boolean {
     const log = this.slotSendLog.get(slot);
     if (!log) return false;
@@ -686,347 +1012,638 @@ export class BotManager {
     this.slotSendLog.set(slot, log);
   }
 
-  /** One extra reflex turn per spike, and only when the room, not we, started it. */
-  private burstAllowed(now: number): boolean {
-    const reaction = this.room.reaction(now);
-    if (reaction.phase !== "spike" || reaction.eventAt === null) return false;
-    if (this.burstSpentOnEvent === reaction.eventAt) return false;
-    if (this.lastSentAt !== null && now - this.lastSentAt < Math.max(3000, (this.store.minInterval * 1000) / 2)) return false;
-    return reaction.ourReactions === 0;
+  /** The floor between one account's own messages. Independent of the room clock. */
+  private accountCooldownMs(): number {
+    const sendable = this.store.slots.filter((slot) => this.sendableSlots.has(slot)).length;
+    const { min } = this.intervalMs();
+    return Math.min(30_000, Math.max(2_000, min * Math.max(1, sendable - 1)));
+  }
+
+  /** Whether this slot may take the room's next turn right now. */
+  private canSend(slot: number, now: number): boolean {
+    if (!this.sendableSlots.has(slot)) return false;
+    if ((this.quarantineUntil.get(slot) ?? 0) > now) return false;
+    if (this.overBudget(slot, now)) return false;
+    const last = this.room.lastSpokeAt(slot);
+    if (last !== null && now - last < this.accountCooldownMs()) return false;
+    const availability = this.availability.get(slot);
+    if (!availability) return false;
+    if (availability.cooldownUntil > now) return false;
+    return availability.ready;
   }
 
   /**
-   * One turn. `slot` is the account whose timer came due in per-account mode,
-   * or null when the room takes a turn and picks who speaks.
+   * Personas worth planning for: signed in, not quarantined, not over budget,
+   * and off their own cooldown by the time the batch could arrive. A plan for
+   * an account that cannot send when its candidate is ready is a candidate
+   * that waits, ages, and is invalidated.
    */
-  private async runTurn(slot: number | null): Promise<void> {
-    if (this.store.slots.length === 0) return;
-    if (this.sendableSlots.size === 0) return;
-    if (this.claude.isRateLimited()) return;
+  private eligiblePersonas(now: number): PlanPersona[] {
+    const out: PlanPersona[] = [];
+    const lead = (this.metrics.totals().latencyP95Ms ?? 2_700) + 1_000;
+    const cooldown = this.accountCooldownMs();
+    for (const slot of this.store.slots) {
+      if (!this.sendableSlots.has(slot)) continue;
+      if ((this.quarantineUntil.get(slot) ?? 0) > now) continue;
+      if (this.overBudget(slot, now)) continue;
+      const last = this.room.lastSpokeAt(slot);
+      if (last !== null && last + cooldown > now + lead) continue;
+      const availability = this.availability.get(slot);
+      if (availability && !availability.ready && availability.cooldownUntil > now + lead) continue;
+      const login = this.slotLogins.get(slot) ?? `slot${slot}`;
+      const persona = this.personaForSlot(slot);
+      out.push({ persona, mood: this.moodFor(persona.identity), memory: this.memoryFor(persona.identity), login, slot });
+    }
+    return out;
+  }
 
-    const turnStartedAt = Date.now();
-    const due = slot !== null || turnStartedAt >= this.nextEligibleAt;
+  // --- buffer ------------------------------------------------------------------------------------------
 
-    // Freshest possible context: chat is read at the moment of the decision.
-    await this.pollChat();
-    this.maybeRefreshMeta();
-
-    if (this.room.size === 0) return;
-    if (this.activeChatters() < this.store.minChatters) return;
-
-    // --- Opportunity: is there anything to say? --------------------------------
-    const intervalMs = Math.max(1, this.store.minInterval) * 1000;
-    const opportunity = scoreOpportunity({
+  /**
+   * Re-judge the buffer. Skipped when the room has not changed and nothing
+   * can have aged out since the last pass: the judgement is semantic and
+   * costs a fingerprint comparison per candidate, which is not free at the
+   * rate the send loop runs.
+   */
+  private pruneBuffer(now = Date.now()): void {
+    const shape = `${this.room.cursor}:${this.room.decisiveVersion}:${this.stream.groundingVersion}:${this.buffer.size()}`;
+    if (shape === this.lastPrunedShape && now - this.lastPrunedAt < PRUNE_TTL_MS) return;
+    this.lastPrunedShape = shape;
+    this.lastPrunedAt = now;
+    const removed = this.buffer.prune({
+      now,
       room: this.room,
       stream: this.stream,
-      lastSentAt: this.lastSentAt,
-      intervalMs,
-      now: turnStartedAt,
+      sendable: this.sendableSlots,
+      knownEmotes: new Set(this.room.observedEmotes().map((e) => e.code)),
     });
-    this.lastOpportunity = opportunity;
+    for (const { candidate, reason, detail } of removed) this.invalidated(candidate, reason, detail);
+    // A candidate leaving the buffer is exactly when a refill may be due.
+    if (removed.length > 0) this.lastPrunedShape = "";
+  }
 
-    let burst = false;
-    if (!due) {
-      if (!(opportunity.burst && this.burstAllowed(turnStartedAt))) return;
-      burst = true;
-    }
-    if (opportunity.score < OPPORTUNITY_THRESHOLD) {
-      this.skip(`nothing to contribute (${opportunity.score.toFixed(2)}: ${opportunity.reasons.join(", ")})`);
-      this.rearmCheapSkip(slot, turnStartedAt);
+  private invalidated(candidate: Candidate, reason: InvalidReason, detail: string): void {
+    this.metrics.recordInvalidation(reason);
+    this.recorder.write({ kind: "invalidated", t: Date.now(), planId: candidate.plan.planId, login: candidate.login, text: candidate.text, reason, detail, ageMs: Date.now() - candidate.createdAt });
+    this.note("invalidated", `${reason}: ${detail}`, candidate.slot, candidate.text, candidate.intent);
+  }
+
+  private validCandidates(now: number): number {
+    return this.buffer.all().filter((c) => c.expiresAt > now).length;
+  }
+
+  // --- generation ------------------------------------------------------------------------------------
+
+  /**
+   * Whether a batch is worth making. Distinct from whether a message may be
+   * sent: this is about spending a model call, and the room's semantics are
+   * allowed to answer it in both modes — in strict they change the batch's
+   * aim rather than cancelling it, which is what `avoid` carries.
+   */
+  private generationWarrant(now: number): { ok: boolean; reason: string | null } {
+    if (this.room.size === 0) return { ok: false, reason: "no chat read yet" };
+    if (this.activeChatters() < this.store.minChatters) return { ok: false, reason: "not enough people in chat" };
+    if (this.provider.isRateLimited()) return { ok: false, reason: this.provider.holdReason?.() ?? "provider holding" };
+    if (this.store.cadenceMode === "strict") return { ok: true, reason: null };
+    const assessment = this.roomAssessment(now);
+    return assessment.active ? { ok: true, reason: null } : { ok: false, reason: assessment.hold ?? "nothing to respond to" };
+  }
+
+  /**
+   * How low the buffer may run before a refill starts: enough candidates to
+   * cover one slow model call at the configured cadence, never fewer than the
+   * policy floor.
+   */
+  private refillDepth(): number {
+    const { min, max } = this.intervalMs();
+    const mean = (min + max) / 2;
+    const p95 = this.metrics.totals().latencyP95Ms ?? 2_700;
+    // At a long interval a second candidate already covers a model call; a
+    // deeper buffer only ages. The policy floor applies to fast cadences.
+    const floor = mean <= 4_000 ? BUFFER_POLICY.refillDepth : 1;
+    return Math.max(floor, Math.ceil((p95 + 500) / mean));
+  }
+
+  /** How many plans the next batch should carry, from cadence and measured latency. */
+  private batchSize(eligible: number): number {
+    const { min, max } = this.intervalMs();
+    const mean = (min + max) / 2;
+    const p95 = this.metrics.totals().latencyP95Ms ?? 2_700;
+    const wanted = Math.ceil((p95 + 1_000) / mean) + this.refillDepth();
+    // A candidate is only worth generating if it will still be fresh when its
+    // turn comes. At a long interval a batch of six would outlive its plans;
+    // cap the batch at what the freshness budget can consume.
+    const fresh = Math.max(2, Math.floor(BUFFER_POLICY.freshnessBudgetMs / mean));
+    const floor = mean <= 4_000 ? BUFFER_POLICY.batchMin : 2;
+    const bounded = Math.max(floor, Math.min(BUFFER_POLICY.batchMax, wanted, fresh));
+    return Math.max(1, Math.min(bounded, eligible * 2));
+  }
+
+  // --- loop B: generation and refill ------------------------------------------------------------
+
+  /**
+   * Keep enough fresh valid candidates in the buffer that the send loop never
+   * waits on the model. Single-flight: one refill request is in the air at a
+   * time, however many times this is called and from wherever. A starved send
+   * clock refocuses that one request rather than starting a dozen more.
+   */
+  private generationPass(trigger: string): void {
+    if (!this.isRunning || this.generationInFlight) return;
+    const now = Date.now();
+    if (now - this.lastGenerationAt < BUFFER_POLICY.minGapMs) return;
+    if (now - this.lastGenerationFailedAt < BUFFER_POLICY.failureBackoffMs) return;
+    const depth = this.validCandidates(now);
+    const starved = depth === 0 && now >= this.nextSendAt;
+    if (!starved && depth > this.refillDepth()) return;
+    const warrant = this.generationWarrant(now);
+    if (!warrant.ok) {
+      this.lastGenerationHold = warrant.reason;
       return;
     }
-
-    let persona: Persona | null;
-    let candidateCount: number;
-    if (slot === null) {
-      const candidates = this.eligible();
-      if (candidates.length === 0) {
-        this.skip("every account is inside its own cooldown");
-        return;
-      }
-      persona = this.select(candidates);
-      candidateCount = candidates.length;
-    } else {
-      persona = this.personaForSlot(slot);
-      candidateCount = 1;
-    }
-    if (!persona) return;
-
-    // Cheaper than the model call it would otherwise pay for, and the one
-    // limit that is not ours to negotiate.
-    if (this.overBudget(persona.slot, turnStartedAt)) {
-      this.skip(`slot ${persona.slot} has used its ${SEND_BUDGET} messages for this 30s window`);
-      this.rearmCheapSkip(slot, turnStartedAt);
+    const eligible = this.eligiblePersonas(now);
+    if (eligible.length === 0) {
+      this.lastGenerationHold = "no account is free to be planned for";
       return;
     }
+    this.lastGenerationHold = null;
+    this.generationInFlight = true;
+    this.lastGenerationAt = now;
+    this.metrics.recordRefill(starved ? "starved" : trigger);
+    void this.generate(eligible)
+      .catch((err) => {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        this.lastGenerationFailedAt = Date.now();
+      })
+      .finally(() => {
+        this.generationInFlight = false;
+        // Candidates just landed, or the call failed and the buffer is still
+        // low. Either way the send loop should look now, not on its next tick.
+        this.onChange();
+      });
+  }
 
-    // Twitch is asked before Claude. A short wait is allowed for a chat view
-    // that is still mounting its composer: a page that is one second from
-    // ready is not an account that cannot talk, and skipping those was why a
-    // freshly opened slot sat out its first minutes.
-    const gate = await this.views.sendGate(persona.slot, GATE_WAIT_MS);
-    if (!gate.ready) {
-      this.lastBlockReason = gate.reason ?? "Twitch is not accepting messages right now.";
-      this.skip(`slot ${persona.slot} cannot post: ${this.lastBlockReason}`);
-      this.rearmCheapSkip(slot, turnStartedAt);
-      return;
-    }
-    this.lastBlockReason = null;
-
-    // --- The local plan, then the one expensive call ---------------------------
-    const identity = persona.identity;
-    const mood = this.moodFor(identity);
-    const memory = this.memoryFor(identity);
+  private async generate(eligible: PlanPersona[]): Promise<void> {
+    const now = Date.now();
     const profile = this.activeProfile();
-    const author = this.slotLogins.get(persona.slot) ?? `slot ${persona.slot}`;
-
-    const plan = buildPlan({
-      persona,
-      mood,
-      memory,
-      speaker: author,
+    // What the room has already covered. In strict cadence this is the whole
+    // answer to a saturated beat: the batch is aimed elsewhere instead of
+    // being cancelled, and the send clock never learns that anything happened.
+    const avoid = this.roomAssessment(now).avoid;
+    const plans = buildBatch({
+      personas: eligible,
       room: this.room,
       stream: this.stream,
       profile,
-      relation: this.relationFor(),
+      count: this.batchSize(eligible.length),
       realisedEmojiRate: this.metrics.recentEmojiRate(),
+      intervalMs: (this.intervalMs().min + this.intervalMs().max) / 2,
+      avoid,
+      now,
     });
-    if (burst) this.burstSpentOnEvent = this.room.reaction(turnStartedAt).eventAt;
+    if (plans.length === 0) return;
+    if (this.store.cadenceMode === "strict" && wasRerouted(plans)) this.metrics.recordStrictReroute();
 
-    const { system, user } = this.buildPrompt(persona, mood, plan, author);
-    const promptTokens = Math.ceil((system.length + user.length) / 4);
+    const persistent = this.provider.supportsSessions?.() === true;
+    const snapshot = !persistent || this.epoch.needsSnapshot;
+    const since = snapshot
+      ? { lines: this.room.snapshotLines(EPOCH_POLICY.snapshotLines), omitted: 0 }
+      : this.room.eventsSince(this.modelSeenSeq, EPOCH_POLICY.deltaLines);
+    const seenUpTo = this.room.cursor;
+
+    const situation = [...new Set(plans.flatMap((p) => p.situation))];
+    const wantsLexicon = plans.some((p) => p.act !== "plain" && p.act !== "question") && Math.random() < 0.5;
+    const lexicon = wantsLexicon ? this.knowledge.relevant(situation, this.room.realLines(4)) : [];
+    const own = this.room.ourRecent(6).map((l) => ({ login: l.login ?? l.author, text: l.text }));
+    const user = buildBatchPrompt({
+      mode: snapshot ? "snapshot" : "delta",
+      channel: this.store.channel,
+      room: this.room,
+      stream: this.stream,
+      lines: since.lines,
+      omitted: since.omitted,
+      plans,
+      ownRecent: own,
+      lexicon,
+      emotes: this.room.observedEmotes().slice(0, 8).map((e) => e.code),
+      now,
+    });
+    const system = this.knowledge.getSystemPrompt();
 
     this.modelCalls += 1;
-    this.metrics.recordConsidered();
-    const generationStartedAt = Date.now();
-    const raw = await this.claude.generateComment(user, system);
-    const latencyMs = Date.now() - generationStartedAt;
-    this.metrics.recordModelCall(promptTokens, Math.ceil((raw ?? "").length / 4), latencyMs);
+    const result = await this.provider.generateBatch({ user, system, keepConversation: persistent, resetBefore: persistent && this.epoch.needsSnapshot });
+    const promptTokens = result.tokens.input + result.tokens.cacheWrite + result.tokens.cacheRead;
 
-    if (!raw) {
-      this.rearmCheapSkip(slot, turnStartedAt);
-      this.skip("the model returned nothing", true);
+    if (!result.ok || !result.text) {
+      this.lastGenerationFailedAt = Date.now();
+      this.metrics.recordBatch({ at: Date.now(), plans: plans.length, candidates: 0, valid: 0, latencyMs: result.latencyMs, tokens: result.tokens, ok: false });
+      if (result.skipped !== true) this.lastError = result.message ?? result.error ?? "the model returned nothing";
+      this.recorder.write({ kind: "batch", t: Date.now(), plans: plans.length, candidates: 0, valid: 0, latencyMs: result.latencyMs, tokens: result.tokens, epochTurn: this.epoch.turns, snapshot, ok: false, error: result.error ?? null });
+      this.log({ at: Date.now(), outcome: "batch", slot: null, reason: `model call failed: ${result.message ?? result.error ?? "no reply"}`, intent: null, candidate: null, duplicateScore: null, promptTokens, calledModel: true });
       return;
     }
 
-    const candidate = parseMessage(raw);
-    const decision = (outcome: BotDecision["outcome"], reason: string, text: string | null, intent: string | null, score: number | null) =>
-      this.log({ at: Date.now(), outcome, slot: persona!.slot, reason, intent, candidate: text, duplicateScore: score, promptTokens, calledModel: true });
-
-    if (candidate === null) {
-      this.quiet += 1;
-      this.metrics.recordSilence();
-      this.rearm(slot, turnStartedAt, true);
-      decision("silence", "the model judged that a real viewer would not have typed", null, null, null);
-      return;
+    // --- session epoch bookkeeping ---
+    if (persistent) {
+      const turns = result.session.turnsInSession;
+      const restarted = turns === 1 && !snapshot;
+      this.epoch.turns = turns ?? this.epoch.turns + 1;
+      this.epoch.contextTokens = result.session.contextTokens ?? promptTokens;
+      this.epoch.sessionId = result.session.sessionId;
+      this.epoch.needsSnapshot =
+        restarted ||
+        this.epoch.contextTokens >= EPOCH_POLICY.contextTokenLimit ||
+        this.epoch.turns >= EPOCH_POLICY.turnLimit;
+      if (this.epoch.needsSnapshot && !restarted) this.epoch.resets += 1;
+      if (restarted) this.epoch.resets += 1;
     }
+    this.modelSeenSeq = seenUpTo;
 
-    // --- Post-generation gates ------------------------------------------------------
-    await this.pollChat();
-    const stale = this.staleness(plan);
-    if (stale) {
-      this.skipped += 1;
-      this.metrics.recordDrop("stale");
-      this.rearm(slot, turnStartedAt, true);
-      decision("dropped", `stale: ${stale}`, candidate, null, null);
-      return;
-    }
-
-    let message = tidy(candidate);
-    const cleaned = this.knowledge.sanitise(message);
-    if (cleaned.removed.length > 0) {
-      message = cleaned.text;
-      if (!message) {
-        this.skipped += 1;
+    // --- intake ---
+    const parsed = parseBatch(result.text, plans);
+    const byId = new Map(plans.map((p) => [p.planId, p]));
+    const known = new Set(this.room.observedEmotes().map((e) => e.code));
+    const preferred = new Set(this.knowledge.getVocabulary().preferred);
+    let valid = 0;
+    const seenTexts = new Set<string>();
+    for (const item of parsed.candidates) {
+      const plan = byId.get(item.planId);
+      if (!plan) continue;
+      let text = tidy(item.text);
+      const cleaned = this.knowledge.sanitise(text);
+      if (cleaned.removed.length > 0) {
+        text = cleaned.text;
+        if (!text) {
+          this.metrics.recordDrop("other");
+          this.note("dropped", `excluded vocabulary: ${cleaned.removed.join(", ")}`, plan.slot, item.text);
+          continue;
+        }
+      }
+      text = text
+        .split(/\s+/)
+        .filter((token) => !(EMOTE_SHAPE.test(token) && !known.has(token) && !preferred.has(token)))
+        .join(" ")
+        .trim();
+      text = this.controlEmoji(text, plan, this.memoryFor(plan.login));
+      if (!text) {
         this.metrics.recordDrop("other");
-        this.rearm(slot, turnStartedAt, true);
-        decision("dropped", `excluded vocabulary: ${cleaned.removed.join(", ")}`, candidate, null, null);
+        this.note("dropped", "nothing left after emote/emoji control", plan.slot, item.text);
+        continue;
+      }
+      const key = text.toLowerCase();
+      if (seenTexts.has(key)) {
+        this.metrics.recordDrop("duplicate");
+        this.note("dropped", "duplicate inside the batch", plan.slot, text);
+        continue;
+      }
+      if (overLength(text, plan)) {
+        this.metrics.recordDrop("over-length");
+        this.note("dropped", `over-composed: ${text.split(/\s+/).length} words against a ${plan.lengthClass} plan`, plan.slot, text);
+        continue;
+      }
+      if (plan.emoteOnly && EMOTE_SHAPE.test(text.split(/\s+/)[0] ?? "") === false) {
+        // An emote-only plan that came back as words is still a fine line; keep it.
+      }
+      seenTexts.add(key);
+      const intent = deriveIntent(text, plan);
+      this.buffer.add(plan, text, intent, Date.now());
+      valid += 1;
+    }
+
+    this.metrics.recordBatch({ at: Date.now(), plans: plans.length, candidates: parsed.candidates.length, valid, latencyMs: result.latencyMs, tokens: result.tokens, ok: true });
+    this.recorder.write({
+      kind: "batch",
+      t: Date.now(),
+      plans: plans.length,
+      candidates: parsed.candidates.length,
+      valid,
+      latencyMs: result.latencyMs,
+      tokens: result.tokens,
+      epochTurn: this.epoch.turns,
+      snapshot,
+      ok: true,
+      error: parsed.error,
+    });
+    this.log({
+      at: Date.now(),
+      outcome: "batch",
+      slot: null,
+      reason: `${plans.length} plans → ${parsed.candidates.length} candidates, ${valid} kept${parsed.declined > 0 ? `, ${parsed.declined} declined` : ""}${parsed.missing.length > 0 ? `, ${parsed.missing.length} missing` : ""}; ${snapshot ? "snapshot" : "delta"} turn ${this.epoch.turns}, ${promptTokens} prompt tokens, ${result.latencyMs} ms`,
+      intent: null,
+      candidate: null,
+      duplicateScore: null,
+      promptTokens,
+      calledModel: true,
+    });
+  }
+
+  // --- dispatch -----------------------------------------------------------------------------------------
+
+  private hold(hold: Hold, retryMs: number): void {
+    const { reason, kind } = hold;
+    this.holds[reason] = (this.holds[reason] ?? 0) + 1;
+    const now = Date.now();
+    // Re-test on a cadence that fits the reason rather than spinning the send
+    // loop against a condition that cannot change in twenty milliseconds.
+    this.nextSendAt = Math.max(this.nextSendAt, now + retryMs);
+    if (reason !== this.lastHold || now - this.lastHoldLoggedAt > 5_000) {
+      this.lastHold = reason;
+      this.lastHoldKind = kind;
+      this.lastHoldLoggedAt = now;
+      if (kind === "semantic") this.metrics.recordSemanticHold(reason);
+      this.recorder.write({
+        kind: "hold",
+        t: now,
+        reason,
+        holdKind: kind,
+        queueValid: this.validCandidates(now),
+        refillInFlight: this.generationInFlight,
+      });
+      this.note("hold", reason);
+    } else {
+      this.lastHoldKind = kind;
+    }
+  }
+
+  private clearHold(): void {
+    this.lastHold = null;
+    this.lastHoldKind = null;
+  }
+
+  /**
+   * The hard blockers. Platform, account and application constraints, in both
+   * modes. Strict cadence is a production target, not permission to ignore
+   * Twitch: nothing here is semantic, and nothing semantic belongs here.
+   */
+  private sendBlocker(now: number): Hold | null {
+    if (!this.store.autoModeEnabled) return { reason: "auto mode is off", kind: "config" };
+    if (this.store.slots.length === 0) return { reason: "no account slots are set up", kind: "config" };
+    if (this.sendableSlots.size === 0) return { reason: "no slot is signed in to Twitch", kind: "platform" };
+    if (this.room.size === 0) return { reason: "no chat read yet", kind: "platform" };
+    if (this.activeChatters() < this.store.minChatters) {
+      return { reason: `waiting for people in chat (${this.activeChatters()} of ${this.store.minChatters})`, kind: "config" };
+    }
+    // The provider only blocks sending when it has also left us with nothing
+    // to send: candidates already in the buffer are still perfectly good.
+    if (this.provider.isRateLimited() && this.validCandidates(now) === 0) {
+      return { reason: this.provider.holdReason?.() ?? "the provider is unavailable", kind: "platform" };
+    }
+    return null;
+  }
+
+  // --- loop C: the room send clock ---------------------------------------------------------------
+
+  /**
+   * Dispatch one message per configured interval, across the whole fleet.
+   *
+   * This is the only loop the operator's Min/Max interval controls, and the
+   * only place a message is chosen. It never generates, never scrapes and
+   * never waits: if the buffer is dry it says so, asks for a refill and comes
+   * straight back.
+   */
+  private sendPass(): void {
+    if (!this.isRunning || this.dispatchInFlight) return;
+    const now = Date.now();
+    if (now < this.nextSendAt) return;
+
+    const blocked = this.sendBlocker(now);
+    if (blocked) {
+      this.hold(blocked, blocked.kind === "config" ? RETRY_MS.config : RETRY_MS.platform);
+      return;
+    }
+
+    // The one semantic gate, and it exists in exactly one mode. Adaptive
+    // cadence is allowed to decide the room does not want another line;
+    // strict cadence has already turned the same finding into a different
+    // batch, upstream, and the clock keeps running.
+    if (this.store.cadenceMode === "adaptive") {
+      const assessment = this.roomAssessment(now);
+      if (!assessment.active) {
+        this.hold({ reason: assessment.hold ?? "nothing to respond to", kind: "semantic" }, RETRY_MS.semantic);
         return;
       }
     }
 
-    message = this.validateEmotes(message, plan);
-    message = this.controlEmoji(message, plan, memory);
-    if (!message) {
-      this.skipped += 1;
-      this.metrics.recordDrop("other");
-      this.rearm(slot, turnStartedAt, true);
-      decision("dropped", "nothing left after emote/emoji control", candidate, null, null);
+    if (this.validCandidates(now) === 0) {
+      this.beginStarvation(now);
+      this.generationPass("starved");
+      this.hold(
+        { reason: this.generationInFlight ? "waiting for candidates" : "no candidates ready", kind: "starved" },
+        RETRY_MS.starved,
+      );
       return;
     }
 
-    // A question the streamer has already answered is the most conspicuous
-    // thing a bot does. Checked against the ledger, not against chat text.
+    const candidate = this.buffer.pick({ now, room: this.room, canSend: (slot) => this.canSend(slot, now) });
+    if (!candidate) {
+      const reasons = this.store.slots
+        .filter((slot) => this.sendableSlots.has(slot))
+        .map((slot) => this.availability.get(slot)?.reason ?? (this.overBudget(slot, now) ? "at the 30s budget" : "in its own cooldown"));
+      this.hold({ reason: `no account can send (${[...new Set(reasons)].join("; ")})`, kind: "account" }, RETRY_MS.account);
+      return;
+    }
+
+    this.endStarvation(now);
+    this.clearHold();
+    this.metrics.recordSendAttempt();
+    this.dispatchInFlight = true;
+    void this.dispatch(candidate)
+      .catch((err) => {
+        this.lastError = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        this.dispatchInFlight = false;
+      });
+  }
+
+  /** The send clock found the buffer empty. Counted once per episode, not per retry. */
+  private beginStarvation(now: number): void {
+    if (this.starvingSince !== null) return;
+    this.starvingSince = now;
+    this.metrics.recordStarvation();
+  }
+
+  private endStarvation(now: number): void {
+    if (this.starvingSince === null) return;
+    this.metrics.recordStarvationEnd(now - this.starvingSince);
+    this.starvingSince = null;
+  }
+
+  /**
+   * How early the send loop must start so the message *lands* on its target.
+   * The operator asked for a gap between messages, not between decisions;
+   * probing the composer and typing into it takes a measurable few hundred
+   * milliseconds and belongs inside the interval, not on top of it.
+   *
+   * Capped at the interval floor, which is the largest lead that can never
+   * pull the next attempt earlier than the message that just landed. Capping
+   * it lower — half the floor was the first attempt — silently puts the rest
+   * of a slow composer back on top of every gap: a 900 ms composer against a
+   * 1-2 s setting measured 1.93 s mean instead of 1.5 s.
+   */
+  private dispatchLeadMs(): number {
+    return this.metrics.dispatchLeadMs(this.intervalMs().min);
+  }
+
+  /**
+   * Arm the clock from a message that landed.
+   *
+   * The anchor is the landed message and nothing else: not the start of the
+   * turn, not the start of generation, not the start of composer probing.
+   * Generation happens ahead of time through the buffer, so none of it is
+   * inside the gap the operator asked for.
+   */
+  private armSendClock(landedAt: number): void {
+    const { min, max } = this.intervalMs();
+    const interval = min + Math.random() * (max - min);
+    this.sendTargetAt = landedAt + interval;
+    this.nextSendAt = Math.max(landedAt + SEND_TICK_MIN_MS, this.sendTargetAt - this.dispatchLeadMs());
+  }
+
+  /** The safety nets, the send, the verification, the re-arm. */
+  private async dispatch(candidate: Candidate): Promise<void> {
+    const startedAt = Date.now();
+    // The landing time this turn was aimed at, before the clock is re-armed.
+    const targetAt = this.sendTargetAt;
+    this.lastDispatchStartedAt = startedAt;
+    const plan = candidate.plan;
+    const message = candidate.text;
+    this.buffer.remove(candidate.id);
+
+    // Safety nets. The buffer already pruned on this tick; these are the
+    // checks that depend on this exact moment.
     if (isQuestion(message)) {
       const primary = primaryConcept(message);
       const answered = primary ? this.stream.answers([primary]) : null;
       if (answered) {
-        this.skipped += 1;
+        this.dropped += 1;
         this.metrics.recordDrop("other");
-        this.rearm(slot, turnStartedAt, true);
-        decision("dropped", `asks what the streamer already established (${answered.subject} = ${answered.value})`, message, "ask_streamer", null);
+        this.note("dropped", `asks what the streamer already established (${answered.subject} = ${answered.value})`, plan.slot, message, candidate.intent);
+        // The clock is not re-armed: the turn never happened, and the next
+        // pass should take another candidate immediately.
+        this.nextSendAt = Date.now() + SEND_TICK_MIN_MS;
         return;
       }
     }
-
-    const intent = deriveIntent(message, plan);
-    const verdict = this.room.isDuplicate(message, intent, { pileOn: plan.act === "echo" });
+    const verdict = this.room.isDuplicate(message, candidate.intent, { pileOn: plan.act === "echo" });
     if (verdict.duplicate) {
-      this.skipped += 1;
+      this.dropped += 1;
       this.metrics.recordDrop(verdict.level === "paraphrase" || verdict.level === "semantic" ? "semantic-duplicate" : "duplicate");
-      this.rearm(slot, turnStartedAt, true);
-      decision("dropped", `${verdict.level} duplicate of "${verdict.against ?? ""}"`, message, intent, verdict.score);
+      this.note("dropped", `${verdict.level} duplicate of "${verdict.against ?? ""}"`, plan.slot, message, candidate.intent, verdict.score);
+      this.nextSendAt = Date.now() + SEND_TICK_MIN_MS;
       return;
     }
 
-    if (overLength(message, plan)) {
-      this.skipped += 1;
-      this.metrics.recordDrop("over-length");
-      this.rearm(slot, turnStartedAt, true);
-      decision("dropped", `over-composed: ${message.split(/\s+/).length} words against a ${plan.lengthClass} plan`, message, intent, null);
-      return;
-    }
+    // Claimed synchronously, so nothing else can pass the same check.
+    const claimId = this.room.claim(message, candidate.intent, plan.slot, plan.login, plan.planId, plan.anchorId);
+    const result = await this.views.injectMessage(plan.slot, message, { gateWaitMs: DISPATCH_GATE_WAIT_MS });
+    const now = Date.now();
 
-    // Claimed synchronously, so a concurrent turn cannot pass the same check.
-    this.room.claim(message, intent, persona.slot, author);
-
-    const result = await this.views.injectMessage(persona.slot, message);
-    if (result.sent) {
-      const now = Date.now();
-      this.consecutiveMisses = 0;
-      this.turnDurations.push(now - turnStartedAt);
-      if (this.turnDurations.length > 10) this.turnDurations.shift();
-      // Anchored to the start of the turn, not to the moment the message
-      // landed. Generating and sending otherwise add themselves to every gap,
-      // so the room slowed down exactly when it was busiest and one unlucky
-      // send showed up as a long silence.
-      this.rearm(slot, turnStartedAt, false);
-      this.recordSend(persona.slot, now);
-      this.sent += 1;
-      this.lastSentAt = now;
-      this.lastMessage = message;
-      this.lastError = null;
-      this.recentPosts.push({ slot: persona.slot, text: message });
-      if (this.recentPosts.length > 20) this.recentPosts = this.recentPosts.slice(-20);
-
-      const style = styleOf(message, new Set(this.room.observedEmotes().map((e) => e.code)));
-      const slang = this.slangIn(message);
-      const topic = this.room.topics(1)[0]?.term ?? null;
-      remember(
-        memory,
-        message,
-        { casing: plan.casing, lengthClass: plan.lengthClass, emoji: style.emoji },
-        plan.act,
-        topic,
-        slang,
-        now,
-      );
-      this.metrics.recordSent({
-        at: now,
-        slot: persona.slot,
-        identity,
-        text: message,
-        style,
-        intent,
-        act: plan.act,
-        target: plan.target,
-        phase: plan.phase,
-        slang,
-        topic,
-        inputTokens: promptTokens,
-        outputTokens: Math.ceil(raw.length / 4),
-        latencyMs,
-      });
-      this.recorder.write({
-        kind: "sent",
-        t: now,
-        slot: persona.slot,
-        identity,
-        text: message,
-        act: plan.act,
-        intent,
-        target: plan.target,
-        phase: plan.phase,
-        lengthClass: plan.lengthClass,
-        casing: plan.casing,
-        inputTokens: promptTokens,
-        outputTokens: Math.ceil(raw.length / 4),
-        latencyMs,
-      });
-      decision(
-        "sent",
-        `${burst ? "burst; " : ""}${result.shown === false ? "pane held back; " : ""}opportunity ${opportunity.score.toFixed(2)}; ${plan.act}/${plan.lengthClass}/${plan.casing}; ${candidateCount} eligible`,
-        message,
-        intent,
-        verdict.score,
-      );
-    } else {
-      this.rearm(slot, turnStartedAt, true);
-      this.room.release(message);
+    if (!result.sent) {
+      this.room.release(claimId);
       this.blocked += 1;
-      this.lastError = result.reason ?? "Twitch rejected the message.";
-      decision("blocked", this.lastError, message, intent, verdict.score);
+      this.lastBlockReason = result.reason ?? "Twitch rejected the message";
+      this.lastError = this.lastBlockReason;
+      const cooldown = /slow mode — (\d+)s/.exec(result.reason ?? "");
+      this.availability.set(plan.slot, {
+        ready: false,
+        reason: this.lastBlockReason,
+        checkedAt: now,
+        cooldownUntil: cooldown ? now + Number(cooldown[1]) * 1000 : now + 2_000,
+      });
+      // Posting the wrong text is worse than posting nothing: quarantine.
+      if (/differs from the candidate|held .* when the message was about to be sent/i.test(this.lastBlockReason)) {
+        this.integrityErrors += 1;
+        this.quarantineUntil.set(plan.slot, now + INTEGRITY_QUARANTINE_MS);
+        this.views.resetComposer?.(plan.slot);
+        this.recorder.write({ kind: "integrity", t: now, outcome: "blocked", login: plan.login, expected: message, actual: this.lastBlockReason, messageId: null });
+      }
+      this.metrics.recordBlocked(this.lastBlockReason);
+      this.note("blocked", this.lastBlockReason, plan.slot, message, candidate.intent, verdict.score);
+      // The room clock is not re-armed: nothing landed, so the target the
+      // operator asked for still stands and the next pass tries another
+      // account against it rather than pushing the cadence out by a failure.
+      this.nextSendAt = now + RETRY_MS.account;
+      return;
     }
+
+    // --- landed ---
+    this.lastBlockReason = null;
+    this.recordSend(plan.slot, now);
+    this.sent += 1;
+    this.lastSentAt = now;
+    this.lastMessage = message;
+    this.lastError = null;
+    this.recentPosts.push({ slot: plan.slot, text: message });
+    if (this.recentPosts.length > 20) this.recentPosts = this.recentPosts.slice(-20);
+    this.availability.set(plan.slot, { ready: true, reason: null, checkedAt: now, cooldownUntil: 0 });
+
+    // The room clock, anchored on the message that just landed.
+    this.metrics.recordDispatchMs(now - startedAt);
+    this.armSendClock(now);
+    // A send drains the buffer; that is a reason to refill, not a reason to
+    // wait for the next heartbeat to notice.
+    this.generationPass("sent");
+
+    const memory = this.memoryFor(plan.login);
+    const style = styleOf(message, new Set(this.room.observedEmotes().map((e) => e.code)));
+    const slang = this.slangIn(message);
+    const topic = this.room.topics(1)[0]?.term ?? null;
+    remember(memory, message, { casing: plan.casing, lengthClass: plan.lengthClass, emoji: style.emoji }, plan.act, topic, slang, now);
+    this.metrics.recordSent({
+      at: now,
+      slot: plan.slot,
+      identity: plan.login,
+      text: message,
+      style,
+      intent: candidate.intent,
+      act: plan.act,
+      target: plan.target,
+      phase: plan.phase,
+      slang,
+      topic,
+      candidateAgeMs: now - candidate.createdAt,
+    });
+    this.recorder.write({
+      kind: "sent",
+      t: now,
+      slot: plan.slot,
+      identity: plan.login,
+      text: message,
+      act: plan.act,
+      intent: candidate.intent,
+      target: plan.target,
+      phase: plan.phase,
+      lengthClass: plan.lengthClass,
+      casing: plan.casing,
+      planId: plan.planId,
+      anchorId: plan.anchorId,
+      candidateAgeMs: now - candidate.createdAt,
+      dispatchMs: now - startedAt,
+      queueValid: this.validCandidates(now),
+      // How late this landed against the target the clock set after the last
+      // message. Buffer depth and this number together say whether the batch
+      // size and refill threshold are right.
+      targetErrorMs: targetAt === 0 ? undefined : Math.round(now - targetAt),
+    });
+    this.log({
+      at: now,
+      outcome: "sent",
+      slot: plan.slot,
+      reason: `${plan.act}/${plan.lengthClass}/${plan.casing}; candidate ${Math.round((now - candidate.createdAt) / 1000)}s old; ${result.shown === false ? "pane held back; " : ""}${this.validCandidates(now)} left in buffer`,
+      intent: candidate.intent,
+      candidate: message,
+      duplicateScore: verdict.score,
+      promptTokens: null,
+      calledModel: false,
+    });
   }
 
-  /** The relation ladder, overridden to `close` when a real person just spoke. */
-  private relationFor(): Relation {
-    const latestReal = this.room.latestRealLine();
-    const realIsFresh = latestReal !== null && latestReal.ageMs < 45_000;
-    const laddered = this.nextRelation();
-    return realIsFresh ? "close" : laddered;
-  }
+  // --- helpers ----------------------------------------------------------------------------------------------
 
   /**
-   * Semantic staleness: what changed while the model was thinking?
-   *
-   * A decisive grounding change (the streamer said something, an event
-   * started, the title changed) invalidates any considered message at once.
-   * Low-information lines — emotes, laughs, one-word reactions — do not; a
-   * reflex during a spike is still a reflex four "lol"s later. Informative
-   * lines from real people invalidate a considered message once a few have
-   * landed. No repair call is ever made.
-   */
-  private staleness(plan: MessagePlan): string | null {
-    if (this.stream.groundingVersion !== plan.groundingVersion) {
-      return "the streamer established something new while generating";
-    }
-    if (this.room.decisiveVersion !== plan.decisiveVersion) {
-      return "a decisive line arrived while generating";
-    }
-    const since = this.room.realLinesSince(plan.roomCursor);
-    if (since.length === 0) return null;
-    const informative = since.filter((line) => !Room.isLowInformation(line.text)).length;
-    const lowInfo = since.length - informative;
-    if (plan.act === "reflex" || plan.act === "echo") {
-      return lowInfo + informative >= 12 ? `${since.length} new lines arrived while generating` : null;
-    }
-    if (informative >= 3) return `${informative} informative lines arrived while generating`;
-    if (lowInfo >= 8) return `${lowInfo} low-information lines arrived while generating`;
-    return null;
-  }
-
-  /**
-   * Wrong-channel emote codes must remain impossible: any token shaped like a
-   * channel emote that has not rendered in this channel is stripped, whether
-   * or not it happens to be on the excluded list.
-   */
-  private validateEmotes(message: string, plan: MessagePlan): string {
-    const known = new Set(plan.emotes);
-    const preferred = new Set(this.knowledge.getVocabulary().preferred);
-    const kept = message
-      .split(/\s+/)
-      .filter((token) => !(EMOTE_SHAPE.test(token) && !known.has(token) && !preferred.has(token)));
-    return kept.join(" ").trim();
-  }
-
-  /**
-   * Distribution-aware emoji control. Not "never the same one as recently":
-   * the plan already sampled whether an emoji fits this message from the
-   * profile, the persona and the moment. What is prevented here is the
-   * mechanical case — one persona using the same visual reaction on
-   * consecutive messages — and a message that carries emoji against a plan
-   * that had none while our realised rate is already above the reference.
+   * Distribution-aware emoji control: the same visual reaction on this
+   * persona's consecutive messages is stripped, and emoji against a no-emoji
+   * plan are stripped while our realised rate runs above the reference.
    */
   private controlEmoji(message: string, plan: MessagePlan, memory: PersonaMemory): string {
     const used = message.match(EMOJI);
@@ -1037,23 +1654,16 @@ export class BotManager {
     const reference = this.activeProfile().metrics.emoji / 100;
     const overBudget = plan.emoji === "none" && rate !== null && rate > reference * 1.5;
     if (repeated.size === 0 && !overBudget) return message;
-    const stripped = message
+    return message
       .replace(EMOJI, (glyph) => (overBudget || repeated.has(glyph) ? "" : glyph))
       .replace(/\s+/g, " ")
       .trim();
-    // An emoji-only message that lost its emoji has nothing left.
-    return stripped;
   }
 
-  /** Preferred/uncommon tokens the message used, for memory and diagnostics. */
   private slangIn(message: string): string[] {
     const vocabulary = this.knowledge.getVocabulary();
     const words = new Set(
-      message
-        .toLowerCase()
-        .replace(/([a-z])\1{2,}/g, "$1")
-        .split(/[^a-z0-9']+/)
-        .filter(Boolean),
+      message.toLowerCase().replace(/([a-z])\1{2,}/g, "$1").split(/[^a-z0-9']+/).filter(Boolean),
     );
     const tokens = [...vocabulary.preferred, ...vocabulary.uncommon]
       .map((t) => t.toLowerCase().replace(/([a-z])\1{2,}/g, "$1"))
@@ -1061,178 +1671,10 @@ export class BotManager {
     return tokens.filter((t) => words.has(t));
   }
 
-  // --- scheduling -------------------------------------------------------------------------
-
-  private rearmCheapSkip(slot: number | null, base: number): void {
-    if (slot === null) return;
-    this.rearm(slot, base, true);
-  }
-
-  private rearm(slot: number | null, base: number, missed: boolean): void {
-    if (slot === null) {
-      if (missed) this.scheduleRetry(base);
-      else this.scheduleNextOpportunity(base);
-      return;
-    }
-    const min = Math.max(1, this.store.minInterval) * 1000;
-    const max = Math.max(min, this.store.maxInterval * 1000);
-    const next = () =>
-      this.slotNextAt.set(
-        slot,
-        Math.max(base + min + Math.random() * (max - min), Date.now() + REARM_FLOOR_MS),
-      );
-    if (!missed) {
-      this.slotMisses.set(slot, 0);
-      next();
-      return;
-    }
-    const misses = (this.slotMisses.get(slot) ?? 0) + 1;
-    this.slotMisses.set(slot, misses);
-    if (misses >= 3) {
-      this.slotMisses.set(slot, 0);
-      next();
-      return;
-    }
-    this.slotNextAt.set(slot, Date.now() + Math.max(400, Math.min(1500, min / 2)));
-  }
-
-  private scheduleRetry(startedAt = Date.now()): void {
-    this.consecutiveMisses += 1;
-    if (this.consecutiveMisses >= 3) {
-      this.consecutiveMisses = 0;
-      this.scheduleNextOpportunity(startedAt);
-      return;
-    }
-    const retry = Math.min(1000, Math.max(400, (this.store.minInterval * 1000) / 3));
-    this.nextEligibleAt = Date.now() + retry;
-  }
-
-  /** Rolling turn cost, reported so the operator can see what a turn costs. */
+  /** Rolling turn cost, for the panel. */
   public expectedTurnMs(): number {
-    if (this.turnDurations.length === 0) return 0;
-    const total = this.turnDurations.reduce((sum, value) => sum + value, 0);
-    return total / this.turnDurations.length;
+    return this.metrics.totals().latencyP50Ms ?? 0;
   }
-
-  /**
-   * `base` is the moment the turn began, so the interval already covers the
-   * time the turn spent generating and sending; there is nothing left to
-   * subtract for it. The floor is what stops a slow turn from firing the next
-   * one the instant it finishes.
-   */
-  private scheduleNextOpportunity(base = Date.now()): void {
-    const min = Math.max(1, this.store.minInterval) * 1000;
-    const max = Math.max(min, this.store.maxInterval * 1000);
-    const target = base + min + Math.random() * (max - min);
-    this.nextEligibleAt = Math.max(target, Date.now() + REARM_FLOOR_MS);
-  }
-
-  // --- the prompt ---------------------------------------------------------------------------
-
-  /**
-   * The prompt, split where it stops changing.
-   *
-   * `system` is the compiled knowledge core: identical on every turn, so the
-   * bridge caches it. `user` is the per-message part: this persona, the
-   * stream, the room, the recent lines, the local plan, and at most a few
-   * lexicon lines retrieved for this situation. The model's only job is the
-   * wording. It is never asked to label, explain or classify.
-   */
-  private buildPrompt(persona: Persona, mood: SessionMood, plan: MessagePlan, author: string): { system: string; user: string } {
-    const brief = this.knowledge.getBrief();
-    const energy = plan.energy;
-    const latestReal = this.room.latestRealLine();
-    const memory = this.memoryFor(persona.identity);
-
-    const realBrief =
-      latestReal === null
-        ? null
-        : [
-            latestReal.streamer
-              ? `THE STREAMER typed, ${ago(latestReal.ageMs)}: "${latestReal.text}"`
-              : `A real viewer (${latestReal.author}) typed, ${ago(latestReal.ageMs)}: "${latestReal.text}"`,
-            latestReal.streamer
-              ? "That is fact about this stream. If it corrects something chat is saying, that bit is dead."
-              : "That is a real person, not one of your side.",
-          ].join("\n");
-
-    const own = memory.lastMessages.slice(-2).map((m) => `"${m.text}"`);
-    const habits = describeHabits(persona);
-
-    // Lexicon retrieval is skipped outright for plain remarks and questions,
-    // and skipped at random otherwise, so roughly half of messages are written
-    // with no slang on the table at all. Retrieval never returns excluded terms.
-    const slangRoll = Math.random();
-    const wantsLexicon =
-      plan.act !== "plain" && plan.act !== "question" && slangRoll < 0.25 + persona.slangIntensity * 0.5;
-    const lexicon = wantsLexicon ? this.knowledge.relevant(plan.situation, this.room.realLines(4)) : [];
-
-    const blocks: (string | null)[] = [
-      `You are ${author}, one viewer in the Twitch chat for ${this.store.channel}. ` +
-        "Type the one message you would type right now, or decide you would type nothing.",
-      `You in particular: ${describePersona(persona, mood)}.${habits ? ` You usually ${habits}.` : ""}`,
-      this.stream.brief().join("\n") || null,
-      realBrief,
-      `The room right now: ${ENERGY_BRIEF[energy] ?? ENERGY_BRIEF.steady}` +
-        (plan.phase !== "idle" ? `; the room is in the ${plan.phase} of a reaction` : "") +
-        ".",
-      "Shared state of the room:\n" + this.room.digest(),
-      "Recent messages, oldest last. A line marked [one of your accounts] was written by your own side: " +
-        "it is not evidence that anything happened. Only the streamer and real viewers establish fact.\n" +
-        this.room.verbatim(8).join("\n"),
-      own.length > 0 ? `Your own last messages, not to be repeated in words or in shape: ${own.join(", ")}` : null,
-      ["This message:", ...planBrief(plan), "- Say one thing. Never repeat, rephrase or re-ask anything above. Never explain."].join("\n"),
-      lexicon.length > 0
-        ? "Words that might fit here, only if one genuinely does; plain language is just as good:\n" +
-          lexicon.map((line) => `- ${line}`).join("\n")
-        : null,
-      "Reply with the message text only, exactly as it would appear in chat. No label, no quotes, no explanation. " +
-        "If a real viewer would type nothing at this moment, reply with exactly: (nothing)",
-    ];
-
-    return {
-      system: brief.trimEnd(),
-      user: blocks.filter((block): block is string => block !== null).join("\n\n"),
-    };
-  }
-}
-
-/**
- * The model's reply as a message, or null when it declined.
- *
- * Only the first line counts. A label from the older `<intent> | <message>`
- * format is stripped if it comes back out of habit; a pipe inside an ordinary
- * message is left alone.
- */
-export function parseMessage(raw: string): string | null {
-  let line = raw.split("\n").map((l) => l.trim()).find((l) => l !== "") ?? "";
-  line = line.replace(/^(message|reply|chat)\s*:\s*/i, "");
-  const split = line.indexOf("|");
-  if (split !== -1) {
-    const label = line.slice(0, split).trim().toLowerCase().replace(/^intent\s*:\s*/, "");
-    if (LEGACY_INTENTS.has(label)) line = line.slice(split + 1).trim();
-  }
-  line = line.replace(/^["'“‘]+|["'”’]+$/g, "").trim();
-  if (!line || DECLINED.test(line)) return null;
-  return line;
-}
-
-/** Kept for the offline harness: the older labelled format, parsed the same way. */
-export function parseReply(raw: string): { intent: string; message: string } {
-  const line = raw.replace(/\s+/g, " ").trim();
-  const split = line.indexOf("|");
-  if (split === -1) return { intent: "other", message: line };
-  const label = line.slice(0, split).trim().toLowerCase().replace(/^intent\s*:\s*/, "");
-  if (!LEGACY_INTENTS.has(label)) return { intent: "other", message: line };
-  return { intent: label, message: line.slice(split + 1).trim() };
-}
-
-/** How long ago, coarsely. Deliberately not a number. */
-function ago(ms: number): string {
-  if (ms < 15_000) return "just now";
-  if (ms < 60_000) return "a moment ago";
-  if (ms < 5 * 60_000) return "a few minutes ago";
-  return "a while back";
 }
 
 /** Twitch caps a message at 500 characters and drops newlines. */
@@ -1245,4 +1687,4 @@ function tidy(text: string): string {
     .slice(0, 500);
 }
 
-export { isQuestion };
+export { isQuestion, percentile, EPOCH_POLICY as epochPolicy };

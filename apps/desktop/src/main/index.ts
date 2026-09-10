@@ -89,10 +89,12 @@ function idleBotStatus(): BotStatus {
     sendableSlots: 0,
     sent: 0,
     blocked: 0,
-    skippedRepeats: 0,
-    stayedQuiet: 0,
-    cheapSkips: 0,
+    dropped: 0,
+    integrityErrors: 0,
     modelCalls: 0,
+    generation: null,
+    cadence: null,
+    room: null,
     knowledge: null,
     decisions: [],
     lastSentAt: null,
@@ -101,7 +103,6 @@ function idleBotStatus(): BotStatus {
     lastError: null,
     holdReason: null,
     stream: null,
-    opportunity: null,
     realised: null,
   };
 }
@@ -164,7 +165,7 @@ async function buildState(): Promise<AppState> {
     minInterval: store.minInterval,
     maxInterval: store.maxInterval,
     minChatters: store.minChatters,
-    perAccountIntervals: store.perAccountIntervals,
+    cadenceMode: store.cadenceMode,
     claude: claudeManager?.getStatus() ?? offlineClaudeStatus(store.claudeUsage),
     bot: botManager?.getStatus() ?? idleBotStatus(),
     provider: {
@@ -274,6 +275,8 @@ function createWindow(): void {
         store.bridgeLaunchMode === "manual"
           ? revealToken(store.bridgeManualTokenEncrypted)
           : null,
+      effort: store.bridgeEffort,
+      leanSystemPrompt: store.bridgeLeanSystemPrompt,
     },
     () => void pushState(),
   );
@@ -467,10 +470,11 @@ ipcMain.handle("automode:minchatters", async (_event, value: number) => {
   await pushState();
 });
 
-/** Whether the interval is per account or per room. Reschedules either way. */
-ipcMain.handle("automode:peraccount", async (_event, enabled: boolean) => {
-  store.setPerAccountIntervals(enabled === true);
-  botManager?.rescheduleForMode();
+/** How the interval is read: adaptive spacing, or a strict production target. */
+ipcMain.handle("automode:cadence", async (_event, mode: string) => {
+  const next = mode === "strict" ? "strict" : "adaptive";
+  store.setCadenceMode(next);
+  botManager?.setCadenceMode(next);
   await pushState();
 });
 

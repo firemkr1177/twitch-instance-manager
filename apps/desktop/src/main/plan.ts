@@ -1,18 +1,18 @@
 import type { ActiveProfile } from "./profiles";
-import type { Energy, Phase, Room } from "./room";
+import type { Energy, Phase, Room, RoomMessage } from "./room";
 import { isQuestion, primaryConcept } from "./room";
 import type { StreamState } from "./stream";
 import { effectiveTrait, recentSlang, type Persona, type PersonaMemory, type SessionMood } from "./personas";
 
 /**
- * The local message plan.
+ * The local batch planner.
  *
  * Decided before the model is called, from the room, the stream, the corpus
- * profile and the persona. It fixes *what kind of chat act fits* — who is
- * speaking, at whom, how long, how loud, whether a question is on the table,
- * which reaction stage the room is in — and leaves the exact wording to the
- * model. Nothing here is a template; nothing here contains words the message
- * must use.
+ * profile and the personas. A batch is several plans for several accounts,
+ * coordinated through the shared room so that they respond to different
+ * things: one reacts to the streamer, one answers a viewer, one notices a
+ * detail, one says something plain. It fixes *what kind of chat act fits* and
+ * its shape, and leaves the wording to the model. Nothing here is a template.
  *
  * Every distribution is sampled, not enforced per message. The profile's
  * measured numbers are the base; conditioning on energy, reaction phase and
@@ -26,12 +26,34 @@ export type LengthClass = "one" | "short" | "medium" | "long";
 export type Casing = "natural" | "lower" | "caps" | "mixed";
 export type Act = "reflex" | "echo" | "reaction" | "observation" | "reply" | "question" | "plain";
 
+/**
+ * How long a candidate written for this plan stays true to the room.
+ *
+ *   moment   a reflex to a beat that is over in seconds
+ *   beat     a reaction or reply to a specific line
+ *   topic    an observation or question about what is going on
+ *   ambient  a plain remark that fits any quiet minute
+ */
+export type Freshness = "moment" | "beat" | "topic" | "ambient";
+
+export const FRESHNESS_TTL_MS: Record<Freshness, number> = {
+  moment: 8_000,
+  beat: 25_000,
+  topic: 60_000,
+  ambient: 90_000,
+};
+
 export interface MessagePlan {
-  speaker: string;
+  planId: string;
+  login: string;
   slot: number;
   act: Act;
   target: Target;
   targetName: string | null;
+  /** The real line this plan responds to, when it responds to one. */
+  anchorId: string | null;
+  anchorText: string | null;
+  anchorSpeaker: "streamer" | "viewer" | null;
   relation: Relation;
   lengthClass: LengthClass;
   targetWords: number;
@@ -50,7 +72,16 @@ export interface MessagePlan {
   echoOf: string | null;
   /** Situation tags for contextual lexicon retrieval. */
   situation: string[];
-  /** Versions the plan was built against, for the staleness gate. */
+  /** A topic the room has worked over; this line must not restate it. */
+  avoidTopic: string | null;
+  /** The room has already reacted to the current beat; do not react to it again. */
+  avoidBeat: boolean;
+  /** The act this plan would have been without the room's saturation. */
+  reroutedFrom: Act | null;
+  freshness: Freshness;
+  createdAt: number;
+  expiresAt: number;
+  /** Versions the plan was built against, for the freshness gates. */
   roomVersion: number;
   decisiveVersion: number;
   groundingVersion: number;
@@ -58,160 +89,189 @@ export interface MessagePlan {
   profileId: string;
 }
 
-export interface PlanInput {
+export interface PlanPersona {
   persona: Persona;
   mood: SessionMood | null;
   memory: PersonaMemory;
-  speaker: string;
+  login: string;
+  slot: number;
+}
+
+export interface BatchInput {
+  personas: PlanPersona[];
   room: Room;
   stream: StreamState;
   profile: ActiveProfile;
-  relation: Relation;
+  /** How many plans to produce. Capped by what the room and roster support. */
+  count: number;
   /** Our realised emoji rate over the recent window, 0–1, or null when unknown. */
   realisedEmojiRate: number | null;
+  /** The room send interval, so no plan is made whose freshness the cadence cannot honour. */
+  intervalMs?: number;
+  /**
+   * What the room's saturation rules out. Strict cadence's alternative to
+   * going quiet: the batch is re-aimed, not cancelled.
+   */
+  avoid?: Avoidance;
   random?: () => number;
+  now?: number;
 }
 
-// --- opportunity -------------------------------------------------------------------
+// --- room assessment ------------------------------------------------------------------
 
-export interface Opportunity {
-  score: number;
-  reasons: string[];
-  /** True when a spike justifies a turn before the interval has elapsed. */
-  burst: boolean;
+/**
+ * What the room is doing, semantically.
+ *
+ * Nothing in here is a send blocker by itself. Adaptive cadence turns these
+ * conditions into silence; strict cadence turns them into a different
+ * conversational plan. That split is the whole point of the pass: "the room
+ * already reacted" is a fact about the *current beat*, not a statement that
+ * our side has nothing to say.
+ */
+export interface RoomSemantics {
+  /** The beat everyone is reacting to has had enough reactions, ours among them. */
+  beatSaturated: boolean;
+  /** The leading topic has been worked over; another line about it repeats. */
+  topicSaturated: boolean;
+  /** Our own accounts are most of the recent chat. */
+  weDominate: boolean;
+  /** Nobody real is in chat at all. */
+  roomDead: boolean;
+  /** Nothing has arrived since our last message. */
+  nothingNew: boolean;
+  /** What the room is on, when it is on something. */
+  leadingTopic: string | null;
+  /** Our share of the recent window, 0-1. */
+  ourShare: number;
 }
 
 /**
- * Whether there is anything to say, scored from a handful of signals.
+ * What the planner must steer around in this batch.
  *
- * Deliberately few, deliberately additive, and each one testable on its own.
- * A due interval is the *opportunity to consider* a message, not a reason to
- * manufacture one: a quiet room with nothing new since our last message scores
- * near zero however long it has been.
+ * Strict cadence's answer to a saturated room: do not add to the covered beat
+ * or the covered topic, take another thread instead. It changes *what* is
+ * generated; it never stops the send clock.
  */
-export function scoreOpportunity(input: {
+export interface Avoidance {
+  /** Do not write another reaction to the beat the room has already covered. */
+  currentBeat: boolean;
+  /** Do not restate this topic. */
+  topic: string | null;
+  /** Prefer acts that move on: replies to other viewers, side topics, plain remarks. */
+  preferMove: boolean;
+}
+
+export const NO_AVOIDANCE: Avoidance = { currentBeat: false, topic: null, preferMove: false };
+
+export interface RoomAssessment {
+  /** Whether the room warrants activity of its own accord. Adaptive cadence reads this. */
+  active: boolean;
+  reasons: string[];
+  semantics: RoomSemantics;
+  /** Adaptive cadence's deliberate reason to stay quiet, or null. */
+  hold: string | null;
+  /** Strict cadence's instruction to the planner, in place of that hold. */
+  avoid: Avoidance;
+}
+
+/** One short phrase for the panel: what strict cadence is doing about `avoid`. */
+export function describeAvoidance(avoid: Avoidance): string | null {
+  if (avoid.currentBeat && avoid.topic) return `choosing another thread, off "${avoid.topic}"`;
+  if (avoid.currentBeat) return "choosing another thread";
+  if (avoid.topic) return `moving off "${avoid.topic}"`;
+  if (avoid.preferMove) return "moving the conversation on";
+  return null;
+}
+
+/**
+ * How the room reads right now.
+ *
+ * Deliberately few signals. A real person typed recently, the streamer is
+ * active, or a reaction is running: active. Nothing new and nobody talking:
+ * hold, until a silence long enough to be conspicuous in a small room.
+ *
+ * `hold` is only ever consulted by adaptive cadence. Strict cadence reads
+ * `avoid` from the same computation and hands it to the planner.
+ */
+export function assessRoom(input: {
   room: Room;
   stream: StreamState;
   lastSentAt: number | null;
   intervalMs: number;
   now?: number;
-}): Opportunity {
+}): RoomAssessment {
   const now = input.now ?? Date.now();
   const { room, stream } = input;
   const reasons: string[] = [];
-
-  const latest = room.latestRealLine();
   const sinceReal = room.sinceRealMs(now);
-  const reaction = room.reaction(now);
-  const energy = room.energy();
   const sinceOurs = input.lastSentAt === null ? null : now - input.lastSentAt;
-
-  // A due turn in a room with real people in it is the baseline opportunity:
-  // the chance to consider a message, worth exactly the threshold on its own.
-  // Everything below moves it up or down from there.
-  let score = OPPORTUNITY_BASE;
-  reasons.push(sinceOurs === null ? "first message" : "due");
-
-  // A deliberate reason to stay silent, as opposed to a discouragement.
-  // Discouragements below thin traffic out; only a hold may take a due turn
-  // under the threshold. Without that distinction a fleet that is most of a
-  // small channel scores 0.30 − 0.10 (share) = 0.20 on every turn and stops
-  // speaking for good: 450 consecutive holds in a recorded session, none of
-  // them a decision anybody meant to make.
-  let hold = false;
-
-  // Something the streamer said or did is the strongest reason there is.
-  if (stream.streamerActiveWithin(30_000, now) || (room.sinceStreamerMs(now) ?? Infinity) < 30_000) {
-    score += 0.35;
-    reasons.push("streamer just spoke");
-  }
-
-  // A real viewer adding something new.
-  if (latest && !latest.streamer && sinceReal !== null && sinceReal < 45_000) {
-    const novelty = room.noveltyOf(latest.text);
-    score += 0.1 + 0.25 * novelty;
-    reasons.push(`new viewer line (novelty ${novelty.toFixed(2)})`);
-  }
-
-  // Reaction phase: a spike is the moment; decay is the moment passing.
-  if (reaction.phase === "spike") {
-    score += 0.2 + 0.2 * reaction.salience;
-    reasons.push(`spike (salience ${reaction.salience.toFixed(2)})`);
-  } else if (reaction.phase === "elaboration") {
-    score += 0.15;
-    reasons.push("elaboration");
-  } else if (reaction.phase === "decay") {
-    score -= 0.15;
-    reasons.push("decay");
-  }
-
-  // Has the room already reacted enough to this event? Counted generously
-  // enough that a fleet does not silence itself after one reply: six messages
-  // where only one is ours is a room that reacted, but six where one is ours
-  // and five are other people's is a room still reacting.
-  if (reaction.phase !== "idle" && reaction.reactions >= 8 && reaction.ourReactions >= 3) {
-    score -= 0.25;
-    hold = true;
-    reasons.push("room already reacted");
-  }
-
-  // Our share of the traffic. Mild: on a small channel our accounts are
-  // supposed to be most of it — that is what the tool is for — so this only
-  // thins things out once we are almost the entire room. It is a hold rather
-  // than a discouragement: being nearly the whole room is a reason to wait for
-  // a real line, and the long-silence branch below lifts it when the wait has
-  // gone on long enough to be conspicuous in itself.
+  const reaction = room.reaction(now);
+  const saturation = room.saturation();
   const share = room.ourShare();
-  if (share > 0.85) {
-    score -= 0.1 * ((share - 0.85) / 0.15);
-    hold = true;
-    reasons.push(`our share ${Math.round(share * 100)}%`);
+  // How long a dead room is left alone before one message breaks the silence.
+  // Never shorter than 45 s whatever the interval: at a 1-2 s setting a dead
+  // room that got a line every eight seconds was the setting overruling the
+  // room, not a person breaking a silence.
+  const patience = Math.max(45_000, 8 * input.intervalMs);
+
+  let active = false;
+  if (stream.streamerActiveWithin(60_000, now) || (room.sinceStreamerMs(now) ?? Infinity) < 60_000) {
+    active = true;
+    reasons.push("streamer active");
+  }
+  if (sinceReal !== null && sinceReal < Math.max(45_000, 4 * input.intervalMs)) {
+    active = true;
+    reasons.push("real people talking");
+  }
+  if (reaction.phase === "spike" || reaction.phase === "elaboration") {
+    active = true;
+    reasons.push(`reaction ${reaction.phase}`);
   }
 
-  // Spoke a moment ago. Only a burst can overcome this.
-  if (sinceOurs !== null && sinceOurs < input.intervalMs / 2) {
-    score -= 0.2;
-    reasons.push("spoke recently");
-  }
+  const beatSaturated = reaction.phase !== "idle" && reaction.reactions >= 8 && reaction.ourReactions >= 3;
+  const weDominate = share > 0.85 && (sinceReal === null || sinceReal < patience);
+  let nothingNew = false;
+  let roomDead = false;
 
-  // A dead room does not get conversation invented for it. Nothing new since
-  // our last message and nobody talking: hold, until enough time has passed
-  // that a person in a small room would say something anyway (SEMANTIC_CHAT
-  // §1.8: in a small chat a long silence is conspicuous).
-  //
-  // Patience scales with the configured interval instead of sitting at a flat
-  // 45s: on a room set to talk every 1–2s a fixed three-quarter-minute hold is
-  // the setting being overruled, not realism. Four intervals keeps a dead room
-  // materially slower than a live one at every setting, and the 45s cap keeps
-  // the original behaviour for wide intervals.
-  const nothingNew = sinceOurs !== null && sinceReal !== null && sinceReal >= sinceOurs;
-  if (energy === "quiet" && nothingNew) {
-    const patience = Math.min(45_000, 4 * input.intervalMs);
-    if ((sinceOurs ?? 0) < patience) {
-      score = Math.min(score, 0.05);
-      hold = true;
-      reasons.push("quiet; nothing new since our last message");
+  let hold: string | null = null;
+  if (beatSaturated) hold = "room already reacted";
+  if (weDominate) hold = `our accounts are ${Math.round(share * 100)}% of recent chat`;
+  if (!active) {
+    if (sinceOurs !== null && sinceOurs < patience) {
+      nothingNew = true;
+      hold = "quiet; nothing new since our last message";
+    } else if (room.activeChatters(5 * 60_000) > 0) {
+      // A long silence in a small room is itself conspicuous; break it.
+      active = true;
+      hold = null;
+      reasons.push("long silence");
     } else {
-      // Long enough that holding is now the conspicuous thing, so every hold
-      // is released: a room that is only us because nobody else is here is not
-      // a room we are drowning out.
-      score = Math.min(score, OPPORTUNITY_BASE);
-      hold = false;
-      reasons.push("quiet; long silence");
+      roomDead = true;
+      hold = "nobody in chat";
     }
   }
 
-  // Nothing is holding, so a due turn is still worth what a due turn is worth.
-  if (!hold) score = Math.max(score, OPPORTUNITY_BASE);
-
-  const burst = reaction.phase === "spike" && score >= 0.6 && reaction.ourReactions === 0;
-  return { score: Math.max(0, Math.min(1, score)), reasons, burst };
+  const avoid: Avoidance = {
+    currentBeat: beatSaturated,
+    topic: saturation.saturated ? saturation.topic : null,
+    preferMove: beatSaturated || saturation.saturated || weDominate,
+  };
+  return {
+    active: active && hold === null,
+    reasons,
+    semantics: {
+      beatSaturated,
+      topicSaturated: saturation.saturated,
+      weDominate,
+      roomDead,
+      nothingNew,
+      leadingTopic: saturation.topic,
+      ourShare: share,
+    },
+    hold,
+    avoid,
+  };
 }
-
-/** What a due turn is worth by itself. */
-export const OPPORTUNITY_BASE = 0.3;
-/** The score a due turn needs before generation is considered. */
-export const OPPORTUNITY_THRESHOLD = 0.25;
 
 // --- sampling helpers -------------------------------------------------------------------
 
@@ -242,99 +302,268 @@ function classOf(words: number): LengthClass {
   return "long";
 }
 
-// --- the plan -------------------------------------------------------------------------------
+const FRESHNESS_OF: Record<Act, Freshness> = {
+  reflex: "moment",
+  echo: "moment",
+  reaction: "beat",
+  reply: "beat",
+  observation: "topic",
+  question: "topic",
+  plain: "ambient",
+};
 
-export function buildPlan(input: PlanInput): MessagePlan {
+let planCounter = 0;
+const nextPlanId = (): string => `p${(++planCounter).toString(36)}`;
+
+// --- the batch -------------------------------------------------------------------------------
+
+interface ActSlot {
+  act: Act;
+  anchor: RoomMessage | null;
+  target: Target;
+  targetName: string | null;
+  echoOf: string | null;
+}
+
+/**
+ * Builds the plans for one batch.
+ *
+ * Coordination happens here, not in the model: which real lines are worth
+ * responding to, which are already taken, at most one question, replies to
+ * distinct viewers, reflexes allowed to converge only during a spike.
+ */
+export function buildBatch(input: BatchInput): MessagePlan[] {
   const random = input.random ?? Math.random;
-  const { persona, mood, memory, room, stream, profile } = input;
-  const now = Date.now();
-  const energy = room.energy();
+  const now = input.now ?? Date.now();
+  const { room, stream, profile } = input;
+  if (input.personas.length === 0 || input.count <= 0) return [];
+
   const reaction = room.reaction(now);
   const phase = reaction.phase;
+  const energy = room.energy();
+  const state = room.state(now);
   const latest = room.latestRealLine();
-  const crowded = energy === "busy" || energy === "chaotic";
+  const avoid = input.avoid ?? NO_AVOIDANCE;
 
+  // A beat the room has already covered is not a beat to react to. The phase
+  // still describes the room — it shapes length, energy and style — but act
+  // allocation behaves as though the moment had passed, because for our side
+  // it has. That is what "the room already reacted" is allowed to mean: the
+  // batch changes, the clock does not.
+  const allocationPhase: Phase = avoid.currentBeat && (phase === "spike" || phase === "elaboration") ? "decay" : phase;
+
+  // --- anchors: real lines worth responding to, not already responded to ----
+  const used = room.anchorsUsed(120_000, now);
+  // The line the room is reacting to, when that beat is off limits.
+  const coveredAnchorId = avoid.currentBeat ? reaction.eventId : null;
+  const anchorPool = room
+    .recentRealLines(10, allocationPhase === "idle" ? 90_000 : 45_000, now)
+    .filter((line) => !used.has(line.id) && !line.isHistorical && line.id !== coveredAnchorId)
+    .reverse(); // newest first
+  const streamerAnchor = anchorPool.find((line) => line.speaker === "streamer" && now - line.at < 120_000) ?? null;
+  const viewerAnchors = anchorPool.filter((line) => line.speaker === "viewer");
+  const takeViewer = (predicate: (line: RoomMessage) => boolean = () => true): RoomMessage | null => {
+    const index = viewerAnchors.findIndex(predicate);
+    if (index === -1) return null;
+    return viewerAnchors.splice(index, 1)[0] ?? null;
+  };
+
+  // --- roster: who speaks, most idle and most talkative first ----------------------------
+  const roster = [...input.personas].sort((a, b) => {
+    const idle = (p: PlanPersona) => {
+      const last = room.lastSpokeAt(p.slot);
+      return last === null ? 5 : Math.min(5, (now - last) / 60_000);
+    };
+    const weight = (p: PlanPersona) => (p.persona.talkFrequency + 0.2) * (1 + idle(p)) * (random() * 0.4 + 0.8);
+    return weight(b) - weight(a);
+  });
+  const count = Math.min(input.count, roster.length * 2);
+
+  // --- act allocation ------------------------------------------------------------------
+  const slots: ActSlot[] = [];
+  const addressable = (line: RoomMessage) => !isQuestion(line.text) || now - line.at < 60_000;
+
+  // One question at most, and only when the room can take one.
+  const saturation = room.saturation();
+  const latestPrimary = latest !== null && !latest.streamer && isQuestion(latest.text) ? primaryConcept(latest.text) : null;
+  const subjectAnswered = latestPrimary !== null && stream.answers([latestPrimary], now) !== null;
+  // Our own side asking twice in a few minutes is an interview, whatever the
+  // wording; a question our accounts asked and nobody answered is still open.
+  const weAsked = room.recentIntents(8).some((i) => i === "ask_streamer" || i === "ask_chat");
+  const questionRoom =
+    allocationPhase !== "spike" &&
+    !saturation.saturated &&
+    !subjectAnswered &&
+    !weAsked &&
+    state.questionRatio < 0.25 &&
+    // Viewers already asking: the room does not need another question from us.
+    (state.openQuestions.length === 0 || random() < 0.25) &&
+    random() < (energy === "quiet" ? 0.45 : 0.22);
+
+  if (allocationPhase === "spike") {
+    // Reflexes converge on the event; that is what a spike is. Half the batch
+    // may be reflexes, one may echo a real viewer's token, the rest elaborate.
+    const reflexes = Math.max(1, Math.ceil(count * 0.5));
+    for (let i = 0; i < reflexes; i += 1) {
+      slots.push({ act: "reflex", anchor: streamerAnchor ?? viewerAnchors[0] ?? null, target: "none", targetName: null, echoOf: null });
+    }
+    const echoable =
+      !reaction.pileOnUsed &&
+      latest !== null &&
+      !latest.streamer &&
+      latest.text.trim().split(/\s+/).length <= 2 &&
+      !isQuestion(latest.text);
+    if (echoable && slots.length < count && random() < 0.5) {
+      slots.push({ act: "echo", anchor: latest, target: "none", targetName: null, echoOf: latest.text.trim() });
+    }
+    while (slots.length < count) {
+      const anchor = takeViewer(addressable);
+      slots.push({ act: slots.length % 2 === 0 ? "reaction" : "observation", anchor: anchor ?? streamerAnchor, target: anchor ? "viewer" : "none", targetName: null, echoOf: null });
+    }
+  } else if (allocationPhase === "elaboration") {
+    if (streamerAnchor) slots.push({ act: "reaction", anchor: streamerAnchor, target: "streamer", targetName: null, echoOf: null });
+    slots.push({ act: "observation", anchor: viewerAnchors[0] ?? streamerAnchor, target: "none", targetName: null, echoOf: null });
+    const reply = takeViewer((line) => addressable(line) && line.text.trim().split(/\s+/).length >= 2);
+    if (reply && slots.length < count) slots.push({ act: "reply", anchor: reply, target: "viewer", targetName: reply.author, echoOf: null });
+    while (slots.length < count) {
+      const anchor = takeViewer(addressable);
+      slots.push({ act: anchor ? "reaction" : slots.length % 2 ? "plain" : "observation", anchor, target: anchor ? "viewer" : "none", targetName: null, echoOf: null });
+    }
+  } else {
+    // Idle or decay: ordinary chat. Respond to what real people said, notice
+    // what is on screen, say something plain, maybe ask one thing.
+    if (streamerAnchor && now - streamerAnchor.at < 60_000) {
+      slots.push({ act: "reaction", anchor: streamerAnchor, target: "streamer", targetName: null, echoOf: null });
+    }
+    const reply = takeViewer((line) => addressable(line) && line.text.trim().split(/\s+/).length >= 2 && now - line.at < 60_000);
+    if (reply) slots.push({ act: "reply", anchor: reply, target: "viewer", targetName: reply.author, echoOf: null });
+    if (questionRoom && slots.length < count) {
+      slots.push({ act: "question", anchor: streamerAnchor, target: "streamer", targetName: null, echoOf: null });
+    }
+    let plainNext = energy === "quiet";
+    while (slots.length < count) {
+      const anchor = takeViewer((line) => addressable(line) && now - line.at < 75_000);
+      if (anchor) {
+        slots.push({ act: random() < 0.6 ? "reaction" : "observation", anchor, target: random() < 0.3 ? "viewer" : "none", targetName: null, echoOf: null });
+      } else {
+        slots.push({ act: plainNext ? "plain" : "observation", anchor: null, target: random() < 0.25 ? "room" : "none", targetName: null, echoOf: null });
+        plainNext = !plainNext;
+      }
+    }
+  }
+
+  // --- assign personas ---------------------------------------------------------------
+  // Questions go to the persona most inclined to ask that has not asked
+  // lately; replies to the persona most inclined to talk to chat, or the one
+  // who was mentioned. Everything else takes the roster in order.
+  const remaining = [...roster];
+  const takeBy = (score: (p: PlanPersona) => number): PlanPersona | null => {
+    if (remaining.length === 0) return null;
+    let best = remaining[0]!;
+    let bestScore = -Infinity;
+    for (const p of remaining) {
+      const s = score(p);
+      if (s > bestScore) {
+        best = p;
+        bestScore = s;
+      }
+    }
+    remaining.splice(remaining.indexOf(best), 1);
+    return best;
+  };
+  const assigned: { slot: ActSlot; who: PlanPersona }[] = [];
+  const questionSlot = slots.find((s) => s.act === "question");
+  if (questionSlot) {
+    const who = takeBy((p) => {
+      const askedRecently = p.memory.lastQuestion !== null && now - p.memory.lastQuestion.at < 4 * 60_000;
+      return askedRecently ? -1 : p.persona.questionBias;
+    });
+    if (who && !(who.memory.lastQuestion !== null && now - who.memory.lastQuestion.at < 4 * 60_000)) {
+      assigned.push({ slot: questionSlot, who });
+    } else {
+      questionSlot.act = "observation";
+      questionSlot.target = "none";
+      if (who) remaining.unshift(who);
+    }
+  }
+  for (const slot of slots) {
+    if (slot === questionSlot && assigned.some((a) => a.slot === slot)) continue;
+    let who: PlanPersona | null;
+    if (slot.act === "reply" && slot.anchor) {
+      const from = (slot.anchor.login ?? slot.anchor.author).toLowerCase();
+      who = takeBy((p) => (room.mentionedRecently(p.login, 3 * 60_000, now)?.from === from ? 10 : p.persona.replyToChat));
+    } else {
+      who = remaining.shift() ?? null;
+    }
+    if (!who) {
+      // Roster exhausted: a second plan for a persona, but never two of the same act.
+      const reuse = roster.find((p) => !assigned.some((a) => a.who === p && a.slot.act === slot.act));
+      if (!reuse) break;
+      who = reuse;
+    }
+    assigned.push({ slot, who });
+  }
+
+  // --- freshness the cadence can honour ---------------------------------------------
+  // A reflex that cannot be sent inside eight seconds is a late reflex, which
+  // is worse than no reflex; at a slow send clock it becomes a reaction, and
+  // a reaction that would wait past its own beat becomes an observation.
+  const interval = input.intervalMs ?? 0;
+  for (const slot of slots) {
+    if ((slot.act === "reflex" || slot.act === "echo") && interval > FRESHNESS_TTL_MS.moment * 0.6) {
+      slot.act = "reaction";
+      slot.echoOf = null;
+    }
+    if ((slot.act === "reaction" || slot.act === "reply") && interval > FRESHNESS_TTL_MS.beat * 0.6) {
+      slot.act = slot.anchor ? "observation" : "plain";
+      if (slot.act === "plain") slot.target = "none";
+    }
+  }
+
+  // --- style per plan ------------------------------------------------------------------
+  const plans: MessagePlan[] = [];
+  for (const { slot, who } of assigned) {
+    plans.push(stylePlan(slot, who, { room, stream, profile, phase, energy, reaction, latest, avoid, realisedEmojiRate: input.realisedEmojiRate, random, now }));
+  }
+  return plans;
+}
+
+/**
+ * Whether the batch was re-aimed away from a beat the room has already
+ * reacted to — the exact condition that makes adaptive cadence go quiet.
+ * Steering off a covered topic is ordinary content control and is not
+ * counted here.
+ */
+export function wasRerouted(plans: MessagePlan[]): boolean {
+  return plans.some((p) => p.avoidBeat || p.reroutedFrom !== null);
+}
+
+function stylePlan(
+  slot: ActSlot,
+  who: PlanPersona,
+  ctx: {
+    room: Room;
+    stream: StreamState;
+    profile: ActiveProfile;
+    phase: Phase;
+    energy: Energy;
+    reaction: ReturnType<Room["reaction"]>;
+    latest: ReturnType<Room["latestRealLine"]>;
+    avoid: Avoidance;
+    realisedEmojiRate: number | null;
+    random: () => number;
+    now: number;
+  },
+): MessagePlan {
+  const { persona, mood, memory } = who;
+  const { room, stream, profile, phase, energy, reaction, avoid, random, now } = ctx;
+  const act = slot.act;
+  const crowded = energy === "busy" || energy === "chaotic";
   const trait = (key: Parameters<typeof effectiveTrait>[2]) => effectiveTrait(persona, mood, key, random);
   const verbosity = trait("verbosity");
   const capsBias = trait("capsBias");
   const emoteUsage = trait("emoteUsage");
   const reactionIntensity = trait("reactionIntensity");
-  const replyToChat = trait("replyToChat");
-  const questionBias = trait("questionBias");
-
-  // --- target ---------------------------------------------------------------------
-  // A natural mixture of streamer-, viewer-, room-directed and untargeted
-  // lines. Social state moves it: being mentioned makes a reply likely; three
-  // streamer-directed messages in a row from our side make a fourth unlikely.
-  const mentioned = room.mentionedRecently(input.speaker, 3 * 60_000, now);
-  const recentTargets = room.recentTargets(3);
-  const streamerStreak = recentTargets.length >= 3 && recentTargets.every((t) => t === "streamer");
-  const viewerAvailable = latest !== null && !latest.streamer && latest.ageMs < 2 * 60_000;
-  const targetWeights: Record<Target, number> = {
-    none: 0.45,
-    room: 0.2,
-    streamer: 0.2 * (streamerStreak ? 0.3 : 1) * (stream.streamerActiveWithin(60_000, now) ? 1.5 : 1),
-    viewer: viewerAvailable ? 0.15 * (0.5 + replyToChat) * (mentioned ? 4 : 1) : 0,
-  };
-  if (phase === "spike") {
-    targetWeights.none *= 2;
-    targetWeights.viewer *= 0.4;
-    targetWeights.streamer *= 0.5;
-  }
-  const target = pick(targetWeights, random);
-  const targetName = target === "viewer" ? (mentioned?.from ?? latest?.author ?? null) : null;
-
-  // --- question gate ------------------------------------------------------------------
-  // Local and cheap. A question is off the table during a spike, when the
-  // ledger already holds the answer to what the room is on about, when the
-  // topic is saturated, when the room is already asking plenty, and when this
-  // persona asked something a few minutes ago.
-  const saturation = room.saturation();
-  const askedRecently = memory.lastQuestion !== null && now - memory.lastQuestion.at < 4 * 60_000;
-  const latestPrimary = latest !== null && !latest.streamer && isQuestion(latest.text) ? primaryConcept(latest.text) : null;
-  const subjectAnswered = latestPrimary !== null && stream.answers([latestPrimary], now) !== null;
-  // The base rate is set from the corpus (question-shaped messages are under
-  // five percent), then moved by the persona and the room: a quiet
-  // conversational room asks more, a busy one less.
-  const questionAllowed =
-    phase !== "spike" &&
-    !saturation.saturated &&
-    !askedRecently &&
-    !subjectAnswered &&
-    room.questionRatio() < 0.25 &&
-    random() < questionBias * (energy === "quiet" ? 0.35 : 0.2);
-
-  // --- act -------------------------------------------------------------------------------
-  // The behaviour class. It shapes the length and style below and is the
-  // pre-generation half of the intent metadata; the post-generation half is
-  // derived from the text (`deriveIntent`), never asked of the model.
-  let echoOf: string | null = null;
-  let act: Act;
-  const echoable =
-    phase === "spike" &&
-    !reaction.pileOnUsed &&
-    latest !== null &&
-    !latest.streamer &&
-    latest.text.trim().split(/\s+/).length <= 2 &&
-    !isQuestion(latest.text);
-  if (phase === "spike") {
-    if (echoable && random() < 0.35) {
-      act = "echo";
-      echoOf = latest!.text.trim();
-    } else {
-      act = "reflex";
-    }
-  } else if (questionAllowed && random() < 0.6) {
-    act = "question";
-  } else if (target === "viewer") {
-    act = "reply";
-  } else if (phase === "elaboration" && random() < 0.6) {
-    act = "observation";
-  } else if (random() < 0.35 + (energy === "quiet" ? 0.2 : 0)) {
-    act = "plain";
-  } else {
-    act = "reaction";
-  }
 
   // --- length --------------------------------------------------------------------------------
   const weights = lengthWeights(profile);
@@ -344,7 +573,6 @@ export function buildPlan(input: PlanInput): MessagePlan {
   const MID = ["4", "5", "6", "7"];
   const LONG = ["8+"];
   if (act === "reflex" || act === "echo") {
-    // VARIATION §10: joining the spike means one word, no cleverness.
     for (const b of Object.keys(weights)) weights[b] = 0;
     weights["1"] = 0.75;
     weights["2"] = 0.2;
@@ -356,25 +584,18 @@ export function buildPlan(input: PlanInput): MessagePlan {
       scale(MID, 1.5);
     }
     if (energy === "quiet") {
-      // SEMANTIC_CHAT §1.8/§2.8: a small room talks more and longer. The
-      // direction is documented; the magnitude is policy and uncalibrated.
       scale(["1"], 0.6);
       scale(MID, 1.5);
       scale(LONG, 2);
     }
     if (crowded) {
-      // VARIATION §1: at speed nothing over about four words is read.
       scale(MID, 0.6);
       scale(LONG, 0.2);
     }
     scale(MID, 0.6 + verbosity * 0.8);
     scale(LONG, 0.4 + verbosity * 1.2);
-    if (act === "question" || act === "reply") {
-      scale(["1"], 0.15);
-    }
-    if (act === "observation") {
-      scale(["1"], 0.3);
-    }
+    if (act === "question" || act === "reply") scale(["1"], 0.15);
+    if (act === "observation") scale(["1"], 0.3);
   }
   const bucket = pick(weights, random);
   let targetWords: number;
@@ -383,16 +604,8 @@ export function buildPlan(input: PlanInput): MessagePlan {
   const lengthClass = classOf(targetWords);
 
   // --- casing ---------------------------------------------------------------------------------
-  // Profile base, then: volume follows the moment (VARIATION §2), the persona's
-  // own bias, and the act. Questions and plain remarks lean lowercase; a spike
-  // reflex leans caps. Nothing forces a percentage on any single message.
   const casingRef = profile.metrics.casing;
-  const casing: Record<Casing, number> = {
-    caps: casingRef.caps,
-    lower: casingRef.lower,
-    natural: casingRef.mixed,
-    mixed: 0,
-  };
+  const casing: Record<Casing, number> = { caps: casingRef.caps, lower: casingRef.lower, natural: casingRef.mixed, mixed: 0 };
   casing.caps *= 0.5 + capsBias;
   casing.lower *= 1.5 - capsBias;
   if (phase === "spike") {
@@ -406,8 +619,6 @@ export function buildPlan(input: PlanInput): MessagePlan {
   if (lengthClass === "long") casing.caps *= 0.3;
   if (lengthClass === "one") casing.caps *= 1.2;
   let chosenCasing = pick(casing, random);
-  // Accidental caps ("Wwwwwww") is excitement leaking into motor control:
-  // rare, and only on a message that is already hot.
   if (chosenCasing === "caps" && phase === "spike" && reactionIntensity > 0.6 && random() < 0.1) chosenCasing = "mixed";
 
   // --- stretching -------------------------------------------------------------------------------
@@ -420,8 +631,6 @@ export function buildPlan(input: PlanInput): MessagePlan {
   const stretch = random() < Math.min(0.7, stretchP);
 
   // --- punctuation ------------------------------------------------------------------------------
-  // Chat is essentially unpunctuated (VARIATION §4). A question may carry its
-  // mark about as often as the corpus shows; anything else almost never.
   let punctuation: "none" | "natural" = "none";
   if (act === "question") {
     const questionMarkShare = profile.metrics.question > 0 ? Math.min(1, 2.1 / profile.metrics.question) : 0.4;
@@ -432,9 +641,6 @@ export function buildPlan(input: PlanInput): MessagePlan {
   }
 
   // --- emoji ----------------------------------------------------------------------------------------
-  // Distribution-aware rather than "not in the last four": the persona's own
-  // usage, the moment, and our realised session rate all move the odds. A
-  // cluster is allowed when the room is actually spiking.
   let emojiP = profile.metrics.emoji / 100;
   emojiP *= 0.4 + emoteUsage * 1.2;
   if (phase === "spike" || phase === "elaboration") emojiP *= 1.4;
@@ -443,14 +649,13 @@ export function buildPlan(input: PlanInput): MessagePlan {
   if (recentEmoji >= 2) emojiP *= 0.25;
   else if (recentEmoji === 1) emojiP *= 0.6;
   const reference = profile.metrics.emoji / 100;
-  if (input.realisedEmojiRate !== null && input.realisedEmojiRate > reference * 1.5) emojiP *= 0.5;
+  if (ctx.realisedEmojiRate !== null && ctx.realisedEmojiRate > reference * 1.5) emojiP *= 0.5;
   let emoji: "none" | "optional" | "cluster" = "none";
   if (random() < Math.min(0.6, emojiP)) {
     emoji = phase === "spike" && reaction.salience > 0.5 && random() < 0.3 ? "cluster" : "optional";
   }
 
   // --- emotes -----------------------------------------------------------------------------------------
-  // Only codes that have rendered in this channel. Never a code from a corpus.
   const observed = room.observedEmotes().slice(0, 6);
   const emotes = observed.map((e) => e.code);
   let emoteOnly: string | null = null;
@@ -469,29 +674,36 @@ export function buildPlan(input: PlanInput): MessagePlan {
   const situation: string[] = [act];
   if (phase !== "idle") situation.push(phase);
   situation.push(energy);
-  if (target !== "none") situation.push(`to:${target}`);
-  if (latest) {
-    const t = latest.text.toLowerCase();
+  if (slot.target !== "none") situation.push(`to:${slot.target}`);
+  const anchor = slot.anchor;
+  if (anchor) {
+    const t = anchor.text.toLowerCase();
     if (/\b(lol|lmao|haha|😂|🤣|😭)/.test(t)) situation.push("laughter");
     if (/\b(nah+|no way|what|wtf|bro+)\b/.test(t)) situation.push("disbelief");
     if (/\b(back|live|yo+|hello|hi)\b/.test(t)) situation.push("greeting");
     if (/\b(w|ww+|lets go+|let's go+|dub)\b/.test(t)) situation.push("hype");
     if (/\b(rip|died|dead|lost|fell|failed|missed)\b/.test(t)) situation.push("failure");
     if (/\b(won|clutch|insane|crazy|got it|finally)\b/.test(t)) situation.push("success");
-    if (latest.streamer) situation.push("streamer-said");
+    if (anchor.speaker === "streamer") situation.push("streamer-said");
   }
   for (const used of recentSlang(memory, 10 * 60_000, now)) situation.push(`avoid:${used}`);
 
+  const freshness = FRESHNESS_OF[act];
+  const relation: Relation = phase === "spike" ? "close" : anchor ? "close" : act === "plain" ? "loose" : "moderate";
   return {
-    speaker: input.speaker,
-    slot: persona.slot,
+    planId: nextPlanId(),
+    login: who.login,
+    slot: who.slot,
     act,
-    target,
-    targetName,
-    relation: phase === "spike" ? "close" : input.relation,
+    target: slot.target,
+    targetName: slot.targetName,
+    anchorId: anchor?.id ?? null,
+    anchorText: anchor?.text ?? null,
+    anchorSpeaker: anchor ? (anchor.speaker === "streamer" ? "streamer" : "viewer") : null,
+    relation,
     lengthClass,
     targetWords,
-    questionAllowed: questionAllowed && act === "question",
+    questionAllowed: act === "question",
     phase,
     energy,
     casing: chosenCasing,
@@ -500,8 +712,17 @@ export function buildPlan(input: PlanInput): MessagePlan {
     emoji,
     emotes,
     emoteOnly,
-    echoOf,
+    echoOf: slot.echoOf,
     situation,
+    avoidTopic: avoid.topic,
+    avoidBeat: avoid.currentBeat,
+    // A reflex or an echo that survives a covered beat would be reacting to
+    // the thing the room is done with; the allocation already moved it, and
+    // this records what it moved from so the reroute can be counted.
+    reroutedFrom: avoid.currentBeat && (phase === "spike" || phase === "elaboration") && act !== "reflex" && act !== "echo" ? "reflex" : null,
+    freshness,
+    createdAt: now,
+    expiresAt: now + FRESHNESS_TTL_MS[freshness],
     roomVersion: room.version,
     decisiveVersion: room.decisiveVersion,
     groundingVersion: stream.groundingVersion,
@@ -510,92 +731,67 @@ export function buildPlan(input: PlanInput): MessagePlan {
   };
 }
 
+/** A single plan, for callers that only need one (the offline harness). */
+export function buildPlan(input: Omit<BatchInput, "count" | "personas"> & { persona: PlanPersona }): MessagePlan | null {
+  return buildBatch({ ...input, personas: [input.persona], count: 1 })[0] ?? null;
+}
+
 // --- the brief --------------------------------------------------------------------------------------------
 
-const RELATION_BRIEF: Record<Relation, string> = {
-  close: "react to what was just said; stay on the same beat",
-  moderate: "do not pile onto the exact thing running; a smaller detail, or a different angle",
-  loose: "move off the current topic: the game, the streamer, the setup, the music, another viewer",
-};
-
 const ACT_BRIEF: Record<Act, string> = {
-  reflex: "a reflex. No thought between the moment and typing. Nothing clever",
-  echo: "join the pile-on: the same idea as the line you are echoing, shorter or identical, nothing added",
-  reaction: "a reaction, not a comment",
-  observation: "a small specific observation about what is happening. Noticing beats being clever",
-  reply: "a line to another viewer: back them up, tease them, continue their joke, or answer them. No @",
-  question: "one short genuine question about one thing nobody has asked",
-  plain: "an ordinary plain remark. No slang needed. Low energy is fine",
+  reflex: "reflex to the moment, no thought",
+  echo: "join the pile-on: same idea as the echoed line, shorter or identical",
+  reaction: "react",
+  observation: "notice one small specific thing",
+  reply: "reply to",
+  question: "one short genuine question nobody asked",
+  plain: "plain low-energy remark, no slang needed",
 };
-
-/** The plan as a few short instruction lines. No numbers the model could hit literally. */
-export function planBrief(plan: MessagePlan): string[] {
-  const lines: string[] = [];
-  lines.push(`- This is ${ACT_BRIEF[plan.act]}.`);
-  if (plan.echoOf) lines.push(`- Echo of: "${plan.echoOf}"`);
-  if (plan.emoteOnly) {
-    lines.push(`- Send only the emote ${plan.emoteOnly}, on its own, possibly repeated two or three times.`);
-  } else {
-    lines.push(`- Length: ${lengthLine(plan)}.`);
-  }
-  if (plan.act !== "reflex" && plan.act !== "echo") lines.push(`- Relation: ${RELATION_BRIEF[plan.relation]}.`);
-  switch (plan.target) {
-    case "streamer":
-      lines.push("- Aimed at the streamer, who will probably never read it.");
-      break;
-    case "viewer":
-      lines.push(`- Aimed at ${plan.targetName ?? "another viewer"}. Do not use @.`);
-      break;
-    case "room":
-      lines.push("- Said to the room in general.");
-      break;
-    default:
-      lines.push("- Not addressed to anyone; just typed.");
-  }
-  lines.push(
-    plan.questionAllowed
-      ? "- A question is acceptable if you genuinely want to know and nobody has asked it."
-      : "- Not a question.",
-  );
-  const style: string[] = [];
-  switch (plan.casing) {
-    case "caps":
-      style.push("all caps");
-      break;
-    case "lower":
-      style.push("all lowercase");
-      break;
-    case "mixed":
-      style.push("caps with a slip, like the shift key was let go mid-word");
-      break;
-    default:
-      style.push("whatever casing comes naturally");
-  }
-  style.push(plan.stretch ? "one stretched vowel is fine" : "no stretched letters");
-  style.push(plan.punctuation === "none" ? "no punctuation" : "punctuation only if it means something");
-  if (plan.emoji === "cluster") style.push("a small cluster of the same emoji is fine");
-  else if (plan.emoji === "optional") style.push("one emoji at the end is fine");
-  else style.push("no emoji");
-  lines.push(`- Typing: ${style.join("; ")}.`);
-  if (plan.emotes.length > 0 && !plan.emoteOnly) {
-    lines.push(`- Emote codes that exist in this channel, if one fits (none is fine): ${plan.emotes.slice(0, 4).join(", ")}. Never any other emote code.`);
-  } else if (!plan.emoteOnly) {
-    lines.push("- No emote codes at all; none are known for this channel yet.");
-  }
-  return lines;
-}
 
 function lengthLine(plan: MessagePlan): string {
   switch (plan.lengthClass) {
     case "one":
       return "one word";
     case "short":
-      return `about ${plan.targetWords} words, a fragment`;
+      return `${plan.targetWords} words`;
     case "medium":
-      return `roughly ${plan.targetWords} words, still a fragment rather than a sentence`;
+      return `~${plan.targetWords} words, a fragment`;
     default:
-      return `up to about ${plan.targetWords} words, one thought`;
+      return `up to ${plan.targetWords} words, one thought`;
   }
+}
+
+/**
+ * One plan as one compact line for the batch prompt. No percentages, no
+ * numbers the model could hit literally beyond the word count.
+ */
+export function planLine(plan: MessagePlan): string {
+  const parts: string[] = [`${plan.planId} · as ${plan.login}`];
+  let act = ACT_BRIEF[plan.act];
+  if (plan.act === "echo" && plan.echoOf) act = `${act} — echo "${plan.echoOf}"`;
+  else if (plan.act === "reply" && plan.anchorText) act = `reply to ${plan.targetName ?? "that viewer"}: "${plan.anchorText.slice(0, 80)}" (no @)`;
+  else if (plan.anchorText && (plan.act === "reaction" || plan.act === "reflex" || plan.act === "observation")) {
+    act = `${act} — ${plan.anchorSpeaker === "streamer" ? "the streamer said" : "a viewer said"} "${plan.anchorText.slice(0, 80)}"`;
+  } else if (plan.act === "question") act = `${act}, to the streamer`;
+  else if (plan.target === "streamer") act = `${act}, aimed at the streamer`;
+  else if (plan.target === "room") act = `${act}, to the room`;
+  parts.push(act);
+  if (plan.emoteOnly) parts.push(`only the emote ${plan.emoteOnly}, maybe repeated 2–3 times`);
+  else parts.push(lengthLine(plan));
+  const style: string[] = [];
+  if (!plan.emoteOnly) {
+    if (plan.casing === "caps") style.push("ALL CAPS");
+    else if (plan.casing === "lower") style.push("lowercase");
+    else if (plan.casing === "mixed") style.push("caps with a slipped shift key");
+    if (plan.stretch) style.push("one stretched vowel ok");
+    style.push(plan.punctuation === "none" ? "no punctuation" : "punctuation only if it means something");
+    if (plan.emoji === "cluster") style.push("a small cluster of one emoji ok");
+    else if (plan.emoji === "optional") style.push("one trailing emoji ok");
+    else style.push("no emoji");
+    if (plan.act !== "question") style.push("not a question");
+  }
+  if (style.length > 0) parts.push(style.join(", "));
+  return parts.join(" · ");
 }
 
 // --- post-generation classification ---------------------------------------------------------------------
@@ -605,8 +801,7 @@ const IMPERATIVE = /^(play|show|go|turn|put|do|stop|try|use|get|open|check|mute|
 /**
  * The behaviour class of a message, derived from its text and the plan it
  * came from. Deterministic and local: the model is never asked to label
- * itself, because a model asked to label its message writes messages worth
- * labelling. The label exists for repetition control and diagnostics only.
+ * itself. The label exists for repetition control and diagnostics only.
  */
 export function deriveIntent(message: string, plan: MessagePlan | null): string {
   const text = message.trim();
@@ -632,8 +827,7 @@ export function deriveIntent(message: string, plan: MessagePlan | null): string 
 
 /**
  * Whether the text egregiously exceeds the plan. A one-word plan that comes
- * back as a sentence is the over-composition this whole pass exists to stop,
- * and it is caught locally rather than with a repair call.
+ * back as a sentence is the over-composition this whole pass exists to stop.
  */
 export function overLength(message: string, plan: MessagePlan): boolean {
   const words = message.trim().split(/\s+/).length;

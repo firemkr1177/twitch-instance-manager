@@ -27,8 +27,7 @@ const api = {
   setAutoModeIntervals: (min: number, max: number) =>
     ipcRenderer.invoke("automode:intervals", min, max),
   setMinChatters: (value: number) => ipcRenderer.invoke("automode:minchatters", value),
-  setPerAccountIntervals: (enabled: boolean) =>
-    ipcRenderer.invoke("automode:peraccount", enabled),
+  setCadenceMode: (mode: "adaptive" | "strict") => ipcRenderer.invoke("automode:cadence", mode),
   loginClaude: (): Promise<ClaudeStatus | null> => ipcRenderer.invoke("claude:login"),
   verifyClaude: (): Promise<ClaudeStatus | null> => ipcRenderer.invoke("claude:verify"),
   logoutClaude: (): Promise<ClaudeStatus | null> => ipcRenderer.invoke("claude:logout"),

@@ -19,14 +19,17 @@ apps/desktop/src/
   main/          Electron main process
     index.ts       window, views, IPC surface, slot switching
     views.ts       Twitch views: layout, chat + emote scrape, stream metadata, message injection
-    bot.ts         auto mode: the tick loop, opportunity, plan, gates, prompt assembly
-    room.ts        shared model of what chat is doing: phases, dedup, emotes, social state
+    bot.ts         auto mode: the room, generation and send loops; the room send clock; session epochs
+    room.ts        shared model of what chat is doing: id-keyed lines, claims and echo verification,
+                   phases, dedup, emotes, social state
     stream.ts      StreamState: title/category/liveness, utterances, the fact ledger, transcript tail
-    plan.ts        opportunity score, the local message plan, surface style, intent derivation
+    plan.ts        the room warrant, the local batch planner, surface style, intent derivation
+    candidates.ts  the candidate buffer and its invalidation rules
+    generation.ts  the batch prompt (snapshot / delta) and the structured reply parser
     personas.ts    login-keyed identity: baseline traits, typing habits, session mood, memory
-    profiles.ts    corpus profiles (measured distributions) and selection
-    knowledge.ts   compiles the markdown knowledge base into the runtime prompt, lexicon retrieval
-    metrics.ts     realised distribution of SENT messages, cost, session quality
+    profiles.ts    corpus profiles (measured distributions), channel-scoped selection
+    knowledge.ts   loads the curated runtime core and community notes verbatim, lexicon retrieval
+    metrics.ts     realised distribution of SENT messages, tokens by kind, cost per sent message
     recorder.ts    aligned session recordings (JSONL)
     claude.ts      direct provider - a hidden claude.ai session
     store.ts       config.json read/write with per-field validation
@@ -37,8 +40,8 @@ apps/desktop/src/
   preload/       context-isolated IPC bridge
   renderer/      the app's own UI (header, rail, settings, diagnostics)
   shared/        types, layout constants, partition naming
-  scripts/       analyser, simulators, blind-review export, corpus-overlap test
-knowledge/       the markdown knowledge base, profiles/ and corpus/ (see CHAT_ENGINE.md)
+  scripts/       analyser, replay harness, pipeline checks, real-model benchmark, blind-review export
+knowledge/       RUNTIME_CORE.md, communities/, the rich markdown, profiles/ and corpus/ (see CHAT_ENGINE.md)
 ```
 
 ---
@@ -99,7 +102,27 @@ It is sourced from a **chat** view, never the stream view - `player.twitch.tv`
 has no chat DOM, so an earlier version that read from the stream always came back
 empty.
 
-Selector chain, first match wins:
+### Identity comes from the page's own props
+
+The chat line element carries only a display name. Two React fibers above it
+sits Twitch's message record, and the script reads it:
+
+| Field | From | Used for |
+|---|---|---|
+| `id` | `message.id` | the room's identity: dedup, echo verification, anchors |
+| `at` | `message.timestamp` | real ordering, reaction timing, "how long ago" |
+| `login`, `userId` | `message.user` | own-line detection, broadcaster, persona mentions |
+| `isBroadcaster` | `message.badges` has `broadcaster`, or the badge `alt` | the one person whose word is final |
+| `isHistorical` | `message.isHistorical` | scrollback never starts a reaction |
+| `replyToId`, `deleted` | `message.reply`, `message.deleted` | threads; removed lines drop out |
+
+A line whose props cannot be reached (a Twitch redesign) falls back to the old
+`author + text` key and is marked `identity: "dom"`. The room then behaves as
+it did before the identity pass for that line only. Two genuine messages with
+the same text from the same person are two events when they have ids, and were
+one before.
+
+Selector chain for the line elements, first match wins:
 
 ```
 div[data-a-target="chat-line-message"]
@@ -107,25 +130,11 @@ div[data-a-target="chat-line-message"]
 [data-test-selector="chat-line-message"]
 ```
 
-For each line:
-
-- **author** - `[data-a-target="chat-message-username"]`, then two fallbacks.
-- **text** - the message body is *walked* node by node rather than collected from
-  a fragment list. A fragment list drops everything that is not plain text, so
-  `@mentions` (their own element) went missing and `"firemkr too tired to talk"`
-  arrived as `"too tired to talk"`. Emote `<img>` nodes contribute their `alt`,
-  which is the emote name, for the same reason.
-- **emotes** - every `<img>` that rendered as an emote (`chat-image` class or an
-  `/emoticons/` source) also reports its code separately. That list feeds the
-  room's cache of emotes that genuinely exist in this channel, which is the only
-  source of emote codes the generator may use.
-- **isBroadcaster** - read from badge `alt` text, not only from the channel name.
-  A display name can differ in case or characters from the channel login, and
-  getting this wrong means the one person in the room whose word is final reads
-  as an ordinary viewer.
-
+The **text** is still the DOM walk: `@mentions` are their own element, emote
+`<img>` nodes contribute their `alt` (the emote code), and every emote that
+rendered is reported separately so the room knows which codes exist here.
 Emote-only messages come back as whitespace runs between image nodes; those are
-collapsed so they do not fill the prompt with blank lines.
+collapsed.
 
 ### Stream metadata
 
@@ -157,17 +166,26 @@ chain that survives rejections.
 ### The send path
 
 ```
-sendGate(slot)      is Twitch willing to accept a message right now?
-  -> focus()        focus the composer, retry once after 250ms
-  -> clipboard      write text, paste into the composer
-  -> Enter          submit
-  -> SendResult     { sent, reason? }
+availability probe   cheap sendGate(slot, 0) calls in the room pass: all the
+                     unread slots at once on the first pass, then one per pass
+                     round robin, so
+                     readiness is never older than a few seconds
+  -> dispatch        the room clock picks a buffered candidate whose account can send
+  -> sendGate(1.5s)  a short wait for a box the probes already saw
+  -> focus()         focus the composer, retry once after 250ms
+  -> fill            insertText (clipboard is the fallback, under the send lock)
+  -> read-back       the box must hold exactly the message, or nothing is sent
+  -> Enter           submit
+  -> confirmLanded   the line must appear with exactly the message's text
+  -> room echo       the id-keyed scrape verifies the claim (see §8)
 ```
 
-`focus()` accepts a **descendant** of the editor as focused, not only an exact
-match: Slate moves focus onto a child text node as soon as the composer has
-content, and requiring an exact match made a working composer look unusable on
-every turn after the first.
+Two verifications, on purpose. `confirmLanded()` compares the posted line for
+**equality**, not containment: a line that contains the message with other text
+attached is reported as `posted text differs from the candidate`, never as a
+success. The room then matches the echoed line against the pending **claim** for
+that login; a mismatch is a send-integrity error that quarantines the account
+for thirty seconds, resets its composer, and is never counted as a sent message.
 
 ### The gate
 
@@ -223,12 +241,31 @@ authoritative is worse than an honest estimate.
 ### bridge
 
 A local Claude CLI process, reached over an IPC pipe (managed mode) or TCP
-(manual mode). Reports **exact** input/output tokens, cache reads, cost, latency,
-time-to-first-token and queue delay.
+(manual mode). Reports **exact** input tokens, cache writes, cache reads, output
+tokens, cost, latency, time-to-first-token and queue delay.
 
-It holds a warm worker with the system prompt already cached, which is why
-`systemPrompt` is fixed at worker start: sending a different one restarts the
-worker. It is a setting, not a per-message field.
+It holds **one** warm worker with the system prompt already cached, which is
+why `systemPrompt` is fixed at worker start: sending a different one restarts
+the worker. The app launches it with `--workers 1`: the chatter keeps a
+persistent room conversation in the worker, and three workers would be three
+memories of the same room.
+
+**Session epochs.** A generation request carries `keepConversation` and
+`resetBefore`. The chatter keeps the conversation between batches so the model
+retains short-term context, and asks for a reset itself when the conversation
+has grown past `EPOCH_POLICY.contextTokenLimit` tokens (24k) or
+`turnLimit` turns (40), when the channel changes, or when the system prompt
+changes (which restarts the worker anyway). Each reply reports
+`turnsInSession` and `contextTokens`; a reply with `turnsInSession: 1` that
+the app did not ask for means the worker restarted, and the next request opens
+with a room snapshot. Nothing depends on Claude Code's session files:
+`--no-session-persistence` stays on and a crash is recovered by re-sending
+compact state. A one-off request (the Test button) leaves `keepConversation`
+off and the worker clears after it, exactly as before.
+
+Two worker flags are settings (`bridgeEffort`, `bridgeLeanSystemPrompt` in
+config.json): `--effort` and `--exclude-dynamic-system-prompt-sections`. See
+CHAT_ENGINE.md §14 for what the benchmark found.
 
 Managed mode needs no stored secret at all. Manual mode stores a pairing token
 encrypted in the OS keystore where one is available, session-only where it is
@@ -259,9 +296,11 @@ Notable defaults:
 | Key | Default | Note |
 |---|---|---|
 | `channel` | `firemkr` | |
-| `minInterval` / `maxInterval` | 10 / 30 s | room-mode pacing |
+| `minInterval` / `maxInterval` | 8 / 20 s | the room send clock: the gap between any two of our messages |
+| `cadenceMode` | `adaptive` | `adaptive`: the interval while the room warrants activity; `strict`: a production target whenever an account can send. The room loop and the generation loop have their own internal cadences and no setting. |
 | `minChatters` | 1 | real people required before auto mode speaks |
-| `perAccountIntervals` | false | each slot on its own timer instead |
+| `bridgeEffort` | `low` | Claude Code `--effort` for the chatter worker; `null` for the CLI default |
+| `bridgeLeanSystemPrompt` | true | pass `--exclude-dynamic-system-prompt-sections` |
 | `recordSessions` | true | write aligned session recordings under `<userData>/sessions/` |
 | `transcriptFile` | null | a file a local transcriber appends streamer speech to |
 | `claudeProvider` | `direct` | bridge is opt-in |
@@ -281,66 +320,136 @@ after the window is open.
 
 `BotManager` in `bot.ts`.
 
-### Why one room, not one bot per account
+### Who owns what
 
-Each account used to run its own timer and its own Claude call. That is why nine
-of them independently asked the streamer the same thing within a few seconds, and
-why the token bill was nine times what it needed to be.
+The application owns timing, account selection and eligibility, Twitch's
+limits, the room, the stream, message identity, recent history, facts and
+questions, semantic coverage, personas, candidate freshness and invalidation,
+duplicate prevention, and whether generation is warranted. The model owns one
+thing: turning a small local plan into natural wording. It is never asked
+whether the turn should exist; `(nothing)` is not part of the contract, and a
+reply that tries to decline is counted and discarded, never posted.
 
-Now: one tick looks at one shared room, decides whether **anybody** should speak,
-picks one persona, and makes **at most one model call**.
+### Three loops, three clocks
 
-### The tick
-
-Room mode ticks every 400-2000 ms (`TICK_FLOOR_MS` / `TICK_CEILING_MS`). The
-floor matters: a fixed 2 s tick silently turned a 1-5 s interval setting into
-2-6 s, which is why a short interval looked ignored.
-
-Per-account mode ticks every 250 ms because several accounts can come due at
-once, but **generation is serialised through the shared room** in both modes:
-one in flight, two during a spike (the second a reflex, still coordinated through
-the same room state). Three prompts running in parallel over the same moment
-was the original "independent interviewers" failure reintroduced through
-concurrency, and it is gone.
-
-### Opportunity, not interval
-
-The interval is when a turn becomes *due*. A due turn is the chance to consider
-a message, and `scoreOpportunity()` (CHAT_ENGINE.md §8) decides whether there is
-anything to say: the streamer just spoke, a real viewer added something new, the
-room is in a reaction, we have not spoken for a while, we are not almost the
-entire room. Below the threshold the tick ends for free, with its reasons logged.
-A quiet room with nothing new since our last message is held until a long
-silence has passed; a spike may buy one burst turn before the interval.
-
-### Order of operations
-
-Everything cheap happens before the expensive call, so a tick that will not
-produce anything costs nothing.
+Three responsibilities, three timers. They share state and never each other's
+timing. Only the send loop is on the interval the operator sets.
 
 ```
-1  pollChat()          scrape DOM -> room.ingestDetailed() -> StreamState, recorder
-   maybeRefreshMeta()  title/category/liveness, once a minute, never awaited
-2  scoreOpportunity()  is there anything to say? (free; ends most idle ticks)
-3  eligible()          slots signed in and off their own cooldown
-4  select()            weighted by talkFrequency, idleness, and being mentioned
-5  sendGate()          ask Twitch before asking Claude
-6  buildPlan()         local: act, target, length, casing, stretch, punctuation, emoji, emotes
-7  buildPrompt()       compiled system core + stream brief + room + plan + retrieved lexicon
-   ------------------- the one expensive call -------------------
-8  generateComment()
-9  parseMessage()      the text, or null for "(nothing)"
-10 post-gates          stale (semantic) / vocabulary / emotes / emoji / answered question / duplicate / over-composed
-11 deriveIntent()      the behaviour class, from the text and the plan
-12 room.claim()        claimed synchronously so a concurrent turn cannot race it
-13 injectMessage()     clipboard-serialised send
-14 record              metrics (realised distribution), persona memory, session recorder
-15 rearm()             next-eligible anchored to when the message actually landed
+room        every 250 ms, rescheduled after the pass finishes, so a slow
+(A)         readChat never queues behind itself and never delays a send
+              readChat() -> room.ingestDetailed() (id-keyed) -> StreamState, recorder
+              room.drainIntegrityEvents() -> verified / mismatch / unclaimed
+              readStreamMeta() once a minute, never awaited
+              availability probes: every slot with no reading at all on the
+                pass that finds them, then one refresh per pass, round robin
+              refreshRoomView(): assessRoom() and buffer.prune(), each
+                recomputed only when the room's shape changed or the 500 ms
+                view TTL expired
+              new lines -> generationPass("room-event")
+
+generation  event-driven: a room event, a send, a batch landing, a starved
+(B)         send slot. A 300 ms heartbeat catches only what none of those
+            cover (a candidate ageing out of a completely still room).
+            Single-flight: one request in the air however many callers ask.
+              when valid depth <= refillDepth (2, or enough to cover one p95
+              model call at the configured cadence) and generation is warranted:
+                eligiblePersonas()   signed in, not quarantined, under budget,
+                                     off cooldown by the time the batch arrives
+                buildBatch(avoid)    4-8 plans for distinct accounts, steered
+                                     off a beat or topic the room has covered
+                buildBatchPrompt()   snapshot (fresh epoch) or delta since the
+                                     model-seen cursor
+                provider.generateBatch()   one model call
+                parseBatch() -> intake (vocabulary, emotes, emoji, in-batch
+                                duplicates, over-length) -> buffer
+
+send        sleeps until nextSendAt (20-200 ms resolution), never on a fixed
+(C)         grid, and never waits on the model or on a scrape
+              sendBlocker()        hard blockers only, in both modes
+              adaptive only        assessRoom().active, else a semantic hold
+              buffer.pick()        a valid candidate whose account can send now
+              safety nets          answered question, duplicate against the room
+              room.claim()         claimed synchronously
+              injectMessage()      1.5 s composer budget, read-back before Enter
+              verify               confirmLanded equality, then the room echo
+              armSendClock(landed) target = landed + min + rand(max - min)
+                                   nextSendAt = target - measured dispatch p50
 ```
 
-Step 15 matters: anchoring to when the work *began* meant a slow generation ate
-the interval. Anchoring to when the message *landed* means the next one is one
-interval after it.
+### The room send clock
+
+`minInterval`/`maxInterval` is the gap between any two of our messages,
+whichever account sends. There is one clock for the fleet; there are no
+per-account timers. Each account keeps its own cooldown
+(`minInterval x (signedIn - 1)`, floored at 2 s and capped at 30 s), its
+18-per-30 s budget, and its slow-mode cooldown from the last probe or send.
+
+The anchor is the **landed message**, never the start of a turn, of generation
+or of composer probing. The interval is the gap between messages, so the clock
+starts the next attempt one measured dispatch median early and the message
+lands on target. That lead is capped at the interval floor, which is the
+largest value that can never pull an attempt earlier than the message that
+just landed; capping it lower silently puts the rest of a slow composer back
+on top of every gap.
+
+**Adaptive** (default), realism first: the interval is the spacing while
+`assessRoom()` says the room warrants activity: a real person typed within
+45 s, the streamer is active, or a reaction is running. Semantic holds: the
+room already reacted, our accounts are more than 85% of the last twelve lines,
+or nothing is new since our last message (until a silence of at least 45 s,
+which is then broken once).
+
+**Strict**, cadence first: the interval is a production target whenever at
+least one account can legitimately send. The same semantic findings never
+touch the clock — they change what is generated (see below). Only the hard
+blockers stop a send: auto mode off, no slots, no signed-in slot, no chat read
+yet, `minChatters`, a provider that is both unavailable and has left the
+buffer empty, an empty buffer, no eligible account, Twitch's own refusal, or a
+send-integrity failure. Every missed slot is recorded with its reason and its
+kind (`cadence.holds`, `cadence.lastHoldKind`).
+
+### Saturation changes the plan, not the clock
+
+`assessRoom()` returns the room's semantics and two readings of them: a `hold`
+for adaptive, and an `Avoidance` for the planner.
+
+| semantics | adaptive | strict |
+| --- | --- | --- |
+| the beat is covered (>= 8 reactions, >= 3 ours) | hold: "room already reacted" | `avoid.currentBeat`: the beat's own line leaves the anchor pool, act allocation drops to the decay branch, so no reflex and no echo — replies to other viewers, observations, side topics, plain remarks instead |
+| the topic is worked over | (content only) | `avoid.topic`: the prompt is told to move on from it; no question is forced in its place |
+| we dominate recent chat | hold | `avoid.preferMove` |
+| dead room / nothing new | hold | (no effect: only hard blockers stop strict) |
+
+`wasRerouted()` counts the first row only — the condition that in adaptive
+produces silence — and it lands in `cadence.strictReroutes`. Adaptive's
+`cadence.semanticHolds` is the same event on the other side of the switch.
+
+### The candidate buffer
+
+One model call produces several candidates for several accounts; the clock
+drains them one at a time. Every candidate carries its plan, the room cursor
+and the decisive and grounding versions it was written against, and an expiry
+by freshness class (reflex 8 s, reaction and reply 25 s, observation and
+question 60 s, plain remark 90 s). `buffer.prune()` runs in the room loop, skipped
+when neither the room nor the buffer has changed inside 500 ms, and throws
+away what the room has moved past: expired; account gone; a streamer fact
+established (questions, streamer-directed lines); a decisive moment replaced
+the one a reflex was for; the anchor line was deleted; the question was
+answered or a viewer asked it; too many informative real lines since the plan;
+someone said it (the room duplicate test); an emote code that has not rendered
+here. Four "lol"s do not invalidate a reflex. A failed candidate never triggers
+a model call by itself; the buffer holds alternatives.
+
+### Session epochs
+
+With the bridge, the worker keeps the conversation between batches. The bot
+tracks `modelSeenSeq`: a fresh epoch opens with the last fourteen lines and
+the compact state; every later request sends only lines after the cursor (at
+most forty, older ones as a count) plus the state that changed. The model's
+conversation is short-term context, never the database: room and stream state
+stay authoritative, and the epoch is reset by the app at 24k context tokens or
+40 turns. Direct mode has no conversation, so every request is a snapshot.
 
 ### Identity
 
@@ -349,66 +458,55 @@ memory live in `BotManager` maps keyed by login and are reset when auto mode
 starts. Emotes observed in the channel are cached to
 `<userData>/emotes-<channel>.json` on stop and revalidated by being seen again.
 
-### Cooldown spacing
+### Send integrity
 
-`eligible()` spaces accounts by `minInterval x (signedInAccounts - 1)` rather
-than a flat multiple. A fixed 3x spacing meant that with two accounts signed in,
-both were always cooling down, no persona was ever eligible, and the room
-interval was silently overridden by a per-account rule.
-
-If nobody is off cooldown, the room interval wins and whoever spoke longest ago
-takes the turn.
+`room.claim()` records what a login is about to post. When the scrape brings
+back a line from that login, the room compares it with the pending claim:
+equal text is **verified** and the line inherits the plan; a line that
+contains the claim's text with other text attached is a **mismatch**; anything
+else from our login is **unclaimed** (typed by hand). A mismatch increments
+`integrityErrors`, quarantines the slot for 30 s, reloads its chat page, and
+is written to the recording. It is never counted as sent.
 
 ### Hold reasons
 
 `holdReason()` walks the reasons auto mode is not posting, in order: auto mode
-off, no slots, none signed in, provider rate-limited (in the provider's own
-words), not enough real chatters (**naming who did count**, because an
-unarguable "0 of 1" cannot be checked against what is visibly on screen), no chat
-read yet, or Twitch blocking.
-
----
+off, no slots, none signed in, provider holding (in the provider's own words),
+not enough real chatters (naming who did count), no chat read yet, Twitch
+blocking, or (adaptive) the room's own hold.
 
 ## 9. Diagnostics
 
-Every turn produces a `BotDecision` in a 20-entry rolling log (and a 5,000-entry
-session log for offline analysis):
-
-```ts
-outcome: "sent" | "silence" | "dropped" | "blocked"
-slot, reason, intent, candidate, duplicateScore, promptTokens, calledModel
-```
-
-The renderer summarises as `N sent, N stayed quiet, N blocked, N dropped`. The
-panel stays minimal; the tooltip carries the rest:
-
-- `modelCalls` and `modelCalls / sent` - cost per sent message is the number
-  that actually matters - plus `cheapSkips`, the ticks that resolved without
-  calling the model, and the last opportunity score with its reasons.
-- The stream: title, category, the active corpus profile and whether it is
-  calibrated, the reaction phase, how many channel emotes have been seen, the
-  transcript source, the facts the streamer has established.
-- The **realised distribution of sent messages** next to the reference profile
-  (one-word, ≤3, ≥8, caps, lower, question, emoji, punctuation), input tokens
-  per sent message, latency p50/p95, and any distribution warnings or
-  session-quality patterns (CHAT_ENGINE.md §12).
-
-`BotStatus.stream`, `BotStatus.opportunity` and `BotStatus.realised` carry the
-same data over IPC.
-
-Meanings:
+Every decision produces a `BotDecision` in a 20-entry rolling log (and a
+5,000-entry session log for offline analysis):
 
 | Outcome | Means |
 |---|---|
-| `sent` | landed in Twitch chat |
-| `silence` | no message was warranted, or the model replied `(nothing)` |
-| `dropped` | a candidate was generated and then rejected by a post-gate |
-| `blocked` | the message was accepted by us and refused by Twitch |
+| `sent` | landed in Twitch chat with exactly the candidate's text |
+| `dropped` | a candidate was rejected at intake or by a dispatch safety net |
+| `blocked` | accepted by us, refused by Twitch or the composer |
+| `invalidated` | a buffered candidate was thrown away before dispatch, with the reason |
+| `integrity` | our login posted something other than the candidate |
+| `hold` | a dispatch slot passed with nothing sent, and why (rate-limited to one log line per reason per 5 s) |
+| `batch` | one model call: plans in, candidates out, epoch turn, prompt tokens, latency |
 
-Staying quiet is a normal outcome, not a fault, and is counted alongside the rest
-rather than hidden as a failure.
+`BotStatus.generation` carries the batch figures: calls, candidates
+generated / kept / sent / invalidated (by reason), buffer depth, starvation,
+latency p50/p95, candidate age at send, the epoch (turn, context tokens,
+resets), tokens by kind (uncached input, cache write, cache read, output) with
+cost, and the three ratios that matter: **model calls per sent message**, cost
+per sent message, prompt tokens per sent message. `BotStatus.room` carries the
+room's own reading (energy, phase, what is saturated, what strict is doing about
+it, room updates per minute) so the panel never reports a semantic finding as
+though auto mode had stopped. `BotStatus.cadence` carries
+the mode, the interval, the measured gap distribution and the hold counts.
 
----
+The panel summarises as `N sent, N model calls, N ready, N blocked, N dropped`;
+the tooltip carries the rest, including the realised distribution of sent
+messages against the active profile.
+
+The bridge panel's "Tokens used" is every token the model processed. The old
+figure was uncached input only, which read as "2" on a 6,000-token call.
 
 ## 10. IPC surface
 
@@ -418,7 +516,7 @@ forty channels, grouped:
 - `state:get`
 - `account:*` - select, step, add, enable, remove, rename, login, signout
 - `channel:set`
-- `automode:*` - set, intervals, peraccount, minchatters
+- `automode:*` - set, intervals, cadence, minchatters
 - `claude:*` - login, verify, logout, resetusage
 - `provider:*` - set, fallback, autostart
 - `bridge:*` - launchmode, pair, start, stop, restart, check, restartworker,
@@ -438,23 +536,24 @@ npm run build
 ```
 
 ```bash
-npm run simulate
+npm run test:pipeline
 ```
 
 `npm run dev` runs Electron with watch. `npm run build` compiles main and
 renderer then copies html/css assets. `npm run dist` packages with
-electron-builder. `npm run typecheck`, `npm run test:bridge` and
-`npm run bench:bridge` are also available.
+electron-builder. `npm run typecheck`, `npm run test:bridge`,
+`npm run test:bridge:resilience` and `npm run bench:bridge` are also available.
 
 The offline suites all load from `dist/`, **not** from `src/` - run
 `npm run build` first or you will be testing stale JavaScript.
 
 | Script | What |
 |---|---|
-| `npm run simulate` | guard suite against an uncooperative model (64 checks) |
-| `npm run simulate:timing` | virtual-clock sessions: intervals, quiet rooms, per-account (26) |
-| `npm run simulate:behaviour` | plan and realised distributions, scenario properties, units (140) |
-| `npm run simulate:all` | all of the above plus the corpus-overlap self-test |
+| `npm run test:pipeline` | identity, integrity, parsing, planning, invalidation, knowledge, profiles, the saturation/reroute split, and the strict / adaptive cadence properties on a virtual clock (98 checks) |
+| `npm run bench:cadence` | the send scheduler alone: mean/p50/p95 gap, share strictly inside the configured band, starvation, model calls per sent message, against ideal and realistic composers |
+| `npm run fixtures` | regenerates the synthetic recordings the cadence checks replay, including the room that reacts hard enough to saturate its own beat |
+| `npm run replay -- <session.jsonl> [--mode strict] [--min 1 --max 2] [--accounts 9]` | replays a recording through the real pipeline with a fake Twitch and a fake model on a virtual clock; prints calls per sent, yield, invalidations, gaps, tokens, cost |
+| `npm run bench:chatter -- <session.jsonl> --minutes 3 --configs low+lean,default` | the same replay in real time against the real Claude Code worker, per effort / lean-prompt configuration; spends API calls |
 | `npm run analyse:corpus` | measure the corpus or a recorded session; `--write` appends a profile snapshot |
 | `npm run export:blind-review -- --generated <session.jsonl>` | unlabelled real/generated mix for a human reviewer |
 | `npm run test:corpus-overlap -- --generated <session.jsonl>` | memorisation check against the corpus |

@@ -114,6 +114,22 @@ export class ClaudeWorker extends EventEmitter {
     this.idleRecycleMs = options.idleRecycleMs ?? 30 * 60_000;
     this.partialMessages = options.partialMessages !== false;
     this.keepSessionEnv = options.keepSessionEnv === true;
+    /** Claude Code effort level, or null for the CLI default. */
+    this.effort = options.effort ?? null;
+    /** Drop the CLI's dynamic coding-agent system sections. */
+    this.leanSystemPrompt = options.leanSystemPrompt === true;
+    /**
+     * Turns the current conversation holds. Zero after a spawn or a `/clear`.
+     * Reported with every result so the caller can tell a continued
+     * conversation from one a crash silently emptied.
+     */
+    this.turnsInSession = 0;
+    /**
+     * The CLI reports `total_cost_usd` cumulatively over a conversation. The
+     * cost of one turn is the difference from the previous result in the same
+     * conversation; this remembers the previous total.
+     */
+    this.sessionCostUsd = 0;
     this.onLog = options.onLog ?? (() => {});
 
     /** "stopped" | "starting" | "ready" | "busy" | "restarting" | "failed" */
@@ -195,6 +211,10 @@ export class ClaudeWorker extends EventEmitter {
       "--setting-sources=",
     ];
     if (this.partialMessages) args.push("--include-partial-messages");
+    if (this.effort) args.push("--effort", this.effort);
+    // The chatter has no tools, no MCP and its own narrow system prompt; the
+    // CLI's dynamic coding-agent sections are dead weight in every request.
+    if (this.leanSystemPrompt) args.push("--exclude-dynamic-system-prompt-sections");
     // Replacing the system prompt rather than appending to it drops Claude
     // Code's whole coding-agent preamble from every request.
     //
@@ -261,6 +281,8 @@ export class ClaudeWorker extends EventEmitter {
     }
 
     this.startedAt = Date.now();
+    this.turnsInSession = 0;
+    this.sessionCostUsd = 0;
     this.metrics.startupMs.push(this.startedAt - startedAt);
     this.metrics.starts += 1;
     this.consecutiveRestarts = 0;
@@ -459,6 +481,8 @@ export class ClaudeWorker extends EventEmitter {
           this.cliVersion = message.claude_code_version ?? this.cliVersion;
         } else if (message.subtype === "conversation_reset") {
           this.sessionId = message.session_id ?? this.sessionId;
+          this.turnsInSession = 0;
+          this.sessionCostUsd = 0;
           this.emit("reset", this.sessionId);
         }
         return;
@@ -601,6 +625,10 @@ export class ClaudeWorker extends EventEmitter {
       const job = {
         id: options.requestId ?? randomUUID(),
         prompt,
+        /** Keep the conversation after this turn (a persistent session epoch). */
+        keepConversation: options.keepConversation === true,
+        /** Clear the conversation before this turn. */
+        resetBefore: options.resetBefore === true,
         timeoutMs: options.timeoutMs ?? this.requestTimeoutMs,
         enqueuedAt: Date.now(),
         resolve,
@@ -664,6 +692,19 @@ export class ClaudeWorker extends EventEmitter {
     // inheriting request N's context.
     await this.clearBarrier;
 
+    // An explicit epoch reset: empty the conversation now, then run the turn
+    // in the fresh one. A conversation that is already empty needs no reset.
+    if (job.resetBefore && this.turnsInSession > 0) {
+      const cleared = await this.sendTurn("/clear", { timeoutMs: 10_000 });
+      if (cleared?.__bridgeError) {
+        this.onLog("worker could not reset its conversation before a turn; restarting");
+        await this.restart("reset failed");
+        this.finish(job, fail("worker_crashed", "The worker had to restart before the turn."));
+        return;
+      }
+      this.metrics.resets += 1;
+    }
+
     const startedAt = Date.now();
     const queueDelayMs = startedAt - job.enqueuedAt;
     const text = job.prompt.startsWith("/") ? "\n" + job.prompt : job.prompt;
@@ -680,9 +721,13 @@ export class ClaudeWorker extends EventEmitter {
       totalMs: completedAt - job.enqueuedAt,
     };
 
-    // Reset the conversation for whoever comes next. Fired now rather than
-    // before the next job so the cost lands in the idle gap, not in latency.
-    this.scheduleClear();
+    if (!envelope?.__bridgeError) this.turnsInSession += 1;
+
+    // A one-off request resets the conversation for whoever comes next, fired
+    // now rather than before the next job so the cost lands in the idle gap.
+    // A persistent-session turn keeps it: the caller owns compaction and asks
+    // for a reset itself.
+    if (!job.keepConversation) this.scheduleClear();
 
     if (envelope?.__bridgeError) {
       this.metrics.failures += 1;
@@ -694,6 +739,16 @@ export class ClaudeWorker extends EventEmitter {
     const outcome = interpret(envelope);
     this.lastJobAt = completedAt;
     this.metrics.jobs += 1;
+
+    // Per-turn cost from the cumulative figure. A total below the previous one
+    // means the conversation was reset underneath us; start counting again.
+    if (outcome.ok && typeof outcome.usage?.costUsd === "number") {
+      const total = outcome.usage.costUsd;
+      const turnCost = total >= this.sessionCostUsd ? total - this.sessionCostUsd : total;
+      this.sessionCostUsd = total;
+      outcome.usage.sessionCostUsd = total;
+      outcome.usage.costUsd = turnCost;
+    }
 
     if (!outcome.ok) {
       this.metrics.failures += 1;
@@ -711,12 +766,20 @@ export class ClaudeWorker extends EventEmitter {
       this.metrics.inputTokens += outcome.usage.inputTokens;
       this.metrics.tokenSamples += 1;
     }
+    if (typeof outcome.usage?.cacheReadTokens === "number") this.metrics.cacheReadTokens += outcome.usage.cacheReadTokens;
+    if (typeof outcome.usage?.cacheCreationTokens === "number") this.metrics.cacheCreationTokens += outcome.usage.cacheCreationTokens;
     if (typeof outcome.usage?.outputTokens === "number") {
       this.metrics.outputTokens += outcome.usage.outputTokens;
     }
     if (typeof outcome.usage?.costUsd === "number") this.metrics.costUsd += outcome.usage.costUsd;
 
-    this.finish(job, { ...outcome, timings });
+    this.finish(job, {
+      ...outcome,
+      timings,
+      sessionId: this.sessionId,
+      turnsInSession: this.turnsInSession,
+      contextTokens: outcome.contextTokens,
+    });
   }
 
   /** `sendTurn`, but with a handle on the turn so timings can be read back. */
@@ -796,6 +859,7 @@ export class ClaudeWorker extends EventEmitter {
       model: this.model,
       cliVersion: this.cliVersion,
       sessionId: this.sessionId,
+      turnsInSession: this.turnsInSession,
       startedAt: this.startedAt,
       uptimeMs: this.startedAt === null ? null : Date.now() - this.startedAt,
       queueDepth: this.queue.length,
@@ -839,8 +903,13 @@ function summariseMetrics(m) {
     timeToFirstTokenMs: summarise(m.firstTokenMs),
     queueDelayMs: summarise(m.queueDelays),
     inputTokens: m.inputTokens,
+    cacheReadTokens: m.cacheReadTokens,
+    cacheCreationTokens: m.cacheCreationTokens,
     outputTokens: m.outputTokens,
     averageInputTokens: m.tokenSamples === 0 ? null : Math.round(m.inputTokens / m.tokenSamples),
+    // The whole prompt as the model saw it, every kind of input token.
+    averagePromptTokens:
+      m.tokenSamples === 0 ? null : Math.round((m.inputTokens + m.cacheReadTokens + m.cacheCreationTokens) / m.tokenSamples),
     averageOutputTokens: m.tokenSamples === 0 ? null : Math.round(m.outputTokens / m.tokenSamples),
       costUsd: m.costUsd,
   };
@@ -970,7 +1039,7 @@ export class WorkerPool {
       const m = worker.metrics;
       for (const key of ["jobs", "failures", "rejected", "queueExpired", "timeouts", "starts",
         "startFailures", "restarts", "crashes", "idleRecycles", "resets", "inputTokens",
-        "outputTokens", "tokenSamples", "costUsd"]) {
+        "cacheReadTokens", "cacheCreationTokens", "outputTokens", "tokenSamples", "costUsd"]) {
         merged[key] += m[key];
       }
       merged.queueHighWater = Math.max(merged.queueHighWater, m.queueHighWater);
@@ -1018,6 +1087,8 @@ function freshMetrics() {
     firstTokenMs: [],
     queueDelays: [],
     inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
     outputTokens: 0,
     tokenSamples: 0,
     costUsd: 0,
@@ -1066,6 +1137,11 @@ function interpret(payload) {
       costUsd: typeof payload.total_cost_usd === "number" ? payload.total_cost_usd : null,
       exact: true,
     },
+    // Everything the model read this turn: the size of the conversation.
+    contextTokens:
+      (payload.usage?.input_tokens ?? 0) +
+      (payload.usage?.cache_read_input_tokens ?? 0) +
+      (payload.usage?.cache_creation_input_tokens ?? 0),
     cliDurationMs: payload.duration_ms ?? null,
     cliApiMs: payload.duration_api_ms ?? null,
   };

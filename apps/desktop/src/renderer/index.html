@@ -33,9 +33,17 @@
           <h3>Auto Mode Settings</h3>
           <p class="popover-help">These apply when Auto Mode is turned on.</p>
 
+          <label class="field popover-field">
+            <span class="label">Cadence mode</span>
+            <select id="cadence-mode">
+              <option value="adaptive">Adaptive — the room may pause the clock</option>
+              <option value="strict">Strict — the interval is a send target</option>
+            </select>
+          </label>
+
           <div class="input-row">
             <label class="field">
-              <span class="label">Min (s)</span>
+              <span class="label">Message cadence — min (s)</span>
               <input type="number" id="min-interval" min="1" step="1" />
             </label>
             <label class="field" style="margin-left: 10px;">
@@ -43,12 +51,7 @@
               <input type="number" id="max-interval" min="1" step="1" />
             </label>
           </div>
-
-          <label class="check">
-            <input id="per-account-intervals" type="checkbox" />
-            <span>Each account on its own timer</span>
-          </label>
-          <p class="help" id="per-account-help"></p>
+          <p class="help" id="cadence-help"></p>
 
           <label class="field popover-field">
             <span class="label">People in chat required</span>
@@ -61,12 +64,20 @@
             </span>
           </label>
 
+          <details class="popover-field">
+            <summary class="label">Advanced</summary>
+            <p class="help" id="room-refresh-help">Room refresh: Auto</p>
+          </details>
+
           <div class="bot-panel">
             <div class="claude-head">
               <span class="label">Posting</span>
               <span id="bot-state" class="claude-state">Idle</span>
             </div>
             <p id="bot-hold" class="bot-hold hidden"></p>
+            <p id="bot-room" class="bot-hold hidden"></p>
+            <p id="bot-send" class="bot-hold hidden"></p>
+            <p id="bot-generation" class="bot-hold hidden"></p>
             <p id="bot-last" class="bot-last hidden"></p>
             <div id="bot-feed" class="bot-feed hidden"></div>
             <p id="bot-error" class="error hidden"></p>

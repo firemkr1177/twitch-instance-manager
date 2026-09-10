@@ -1,0 +1,4 @@
+{"kind":"meta","t":1800000000000,"channel":"synthetic","title":"quiet","category":"Just Chatting","live":true}
+{"kind":"chat","t":1800000002000,"id":"d1","author":"lonely","text":"hey","role":"viewer","ours":false}
+{"kind":"chat","t":1800000300000,"id":"d2","author":"lonely","text":"still here","role":"viewer","ours":false}
+{"kind":"chat","t":1800000600000,"id":"d3","author":"lonely","text":"ok bye","role":"viewer","ours":false}

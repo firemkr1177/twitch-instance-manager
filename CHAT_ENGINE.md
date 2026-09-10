@@ -16,97 +16,98 @@ around this.
 no template. The knowledge base teaches the model *why* a viewer says something;
 the model constructs every message from scratch.
 
-**The model's only job is the wording.** Everything else — whether anyone
-should speak, who, at whom, how long, how loud, whether a question is on the
-table, which stage of a reaction the room is in — is decided locally, cheaply,
-before the call, from the room, the stream and the corpus. The model is never
-asked to label, classify or explain its own message. Asking it to did what you
-would expect: it wrote messages worth labelling.
+**The model's only job is the wording.** Whether anyone should speak, who, at
+whom, how long, how loud, whether a question is on the table, which stage of a
+reaction the room is in, how fresh a candidate still is — all of it is decided
+locally, cheaply, before and after the call, from the room, the stream and the
+corpus. The model is never asked to label, classify or explain its own message,
+and it is never asked whether the turn should exist. Once the scheduler has
+chosen to generate, the model writes; `(nothing)` is not a legal output of the
+generation contract, and a reply that tries it is counted and discarded.
+
+**One call, several messages.** A batch of plans for several accounts goes
+out; several candidates come back; the room's send clock posts them one at a
+time and throws away whichever the room has moved past. The figure that
+matters is model calls per successful sent message.
 
 Two hard rules, enforced in the prompt:
 
 1. **The reasoning is never spoken.** No message may explain, narrate or hint at
    the analysis behind it.
-2. **Silence is a legal output.** The model replies `(nothing)` when a real
-   viewer would not have typed. So does the scheduler, before the model is ever
-   called: a timer expiring is an opportunity to *consider* a message, not a
-   reason to manufacture one.
+2. **Silence is the scheduler's decision, not the model's.** A dead room, a
+   room our accounts dominate, or a room that already reacted is held locally
+   (adaptive cadence) or turned into a different plan (strict cadence). The
+   model is only consulted when a message is wanted.
 
----
-
-## 2. The knowledge base and the prompt compiler
+## 2. The knowledge base and the runtime prompt
 
 Markdown under `knowledge/`, hand-editable, layered so a different community can
 be dropped in without touching the reasoning.
 
 ```
-SEMANTIC_CHAT.md      universal reasoning       rarely changes
-PHRASE_FAMILIES.md    universal intent model    rarely changes
-VARIATION.md          universal typing model    rarely changes
-SLANG_KNOWLEDGE.md    lexicon                   grows with every scrape
+RUNTIME_CORE.md         the standing system prompt, verbatim       curated by hand
+communities/<login>.md  channel-scoped notes, verbatim              one per channel
+communities/default.md  conservative notes for an unmeasured channel
+VOCABULARY.md           term tiers                                  parsed at runtime
+SLANG_KNOWLEDGE.md      lexicon                                     parsed for retrieval
       |
-COMMUNITY_STYLE.md    this community only       swap to re-skin the personality
-VOCABULARY.md         term tiers                parsed at runtime
-profiles/*.json       measured distributions    written by the analyser, never by hand
-CHAT_EXAMPLES.md      calibration               reference, never sent
-DATASET_NOTES.md      evidence                  reference, never sent
-corpus/               raw data                  never sent, never retrieved from
+SEMANTIC_CHAT.md        universal reasoning        source material, never sent
+PHRASE_FAMILIES.md      universal intent model     source material, never sent
+VARIATION.md            universal typing model     source material, never sent
+COMMUNITY_STYLE.md      the reference community    source material, never sent
+profiles/*.json         measured distributions     written by the analyser, never by hand
+CHAT_EXAMPLES.md        calibration                reference, never sent
+DATASET_NOTES.md        evidence                   reference, never sent
+corpus/                 raw data                   never sent, never retrieved from
 ```
 
-The markdown files are the **source of truth**, but not every paragraph belongs
-in every inference. `knowledge.ts` is a compiler, not a copier. It builds four
-layers:
+### Nothing is compressed automatically
 
-| Layer | Where | Contents | Changes |
-|---|---|---|---|
-| A. tiny stable core | system block | is slang appropriate, would silence be natural, the anti-robot list, your position in the room, family selection, casing/punctuation/grammar/shapes/crowd sections of VARIATION | never between messages |
-| B. community core | system block | character of the room, the axis settings, supportive-vs-hostile, the vocabulary tiers | never between messages |
-| C. relevant knowledge | user block | at most three lexicon entries retrieved for this candidate, plus their near-neighbour pairs | per message, often empty |
-| D. dynamic state | user block | persona, stream state, room digest, recent lines, the local plan | per message |
+The previous runtime prompt was compiled from the rich files by keeping the
+first sentence of every paragraph. The forensic audit found that this kept
+*"in a large chat silence is the most common correct output"* and dropped the
+sentence that corrected it for small rooms, and that one edit was a measurable
+share of the 25% `(nothing)` rate. A prompt is now edited by a person or not
+at all: `RUNTIME_CORE.md` is written as prompt text and sent as it is, and so
+are the community notes. The rich files stay the human-readable source of
+truth, to be distilled into the core deliberately.
 
-A and B go in the system block, which the bridge caches (see ARCHITECTURE.md
-§6). C and D go in the user block.
+The core covers only what the model needs while writing a line: position in
+the room, streamer versus viewer, do not ask what is answered, short and plain,
+chat grammar, intensity, variety across accounts, vocabulary restrictions, and
+what never to produce. Everything the application decides locally — whether to
+speak, who speaks, length, casing, punctuation, emoji, which emotes exist — is
+absent. Reference-room statistics are absent.
 
-### Compression
-
-Sections are selected by `## N.` / `### N.M` heading number (`PROFILES.compact`
-in `knowledge.ts`) and reduced to their lead sentences: each paragraph and
-bullet keeps its first sentence, tables keep their first two columns, and the
-`**Measured.**` / `**Corpus.**` commentary is dropped because those numbers are
-applied locally by the plan rather than read by the model.
-
-| Profile | System block | Notes |
+| | Before | After |
 |---|---|---|
-| `compact` (default) | ~11.4 KB, ~2.9k tokens | the compiled runtime prompt |
-| `core` | ~35.6 KB, ~8.9k tokens | the older whole-section brief |
-| `full` | ~57 KB, ~14k tokens | everything |
+| System prompt | 11,420 chars, ~2.9k est. tokens, compiled | ~4.2k chars, ~1.05k est. tokens, verbatim |
+| Community text | Kai Cenat orbit on every channel | `communities/<login>.md`, or the conservative default |
 
-Set with `KNOWLEDGE_PROFILE=core` or `full`. Renumbering a heading changes what
-gets sent — renumber deliberately.
+### Community notes are channel-scoped
+
+`communities/<login>.md` is used when the app is pointed at that channel;
+otherwise `communities/default.md`, which describes nothing it does not know:
+no cast, no in-jokes, no emotes. The reference community's notes live in
+`communities/kaicenat.md`. The same rule applies to the corpus profiles (§3).
 
 ### Contextual lexicon retrieval
 
 `SLANG_KNOWLEDGE.md` is parsed into an index: every `### \`term\`` entry with its
-meaning, fits-when and forced-when, tagged by the situation its section covers
-(laughter, disbelief, hype, failure, greeting, request, ...). Per message,
-`relevant(situation, recentLines)` scores entries by tag overlap with the plan,
-by whether the room is currently using the term, and against the persona's own
-recent slang; it returns at most three one-line entries and up to two
-near-neighbour rows from §11. Excluded terms are never returned.
-
-Retrieval is skipped outright for plain remarks and questions, and skipped at
-random otherwise (`0.25 + slangIntensity × 0.5`), so roughly half of messages are
-written with no slang on the table at all. What is retrieved is offered as
-"words that might fit, only if one genuinely does; plain language is just as
-good". Suggestions are possibilities, not ingredients.
+meaning and forced-when, tagged by the situation its section covers. Per batch,
+`relevant(situation, recentLines)` scores entries by tag overlap with the
+batch's plans, by whether the room is currently using the term, and against
+the personas' own recent slang; it returns at most three one-line entries and
+one near-neighbour row. Excluded terms are never returned. Retrieval is skipped
+for about half of batches, so plain language stays the default.
 
 ### Where files load from
 
 First match wins: `<userData>/knowledge/`, `<resources>/knowledge/`,
-`<repo>/knowledge/`. Modification times are checked before every message; save a
-file and the next message uses it.
-
----
+`<repo>/knowledge/`. Modification times are checked before every batch; save a
+file and the next batch uses it. Changing `RUNTIME_CORE.md` or the community
+notes changes the bridge worker's system prompt, which restarts the worker and
+opens a fresh session epoch.
 
 ## 3. The corpus and the profiles
 
@@ -138,17 +139,18 @@ overwritten**, so drift between scrapes stays visible.
 ### Profiles, not one blended Twitch
 
 The two-channel corpus is not universal Twitch behaviour. `profiles.ts` selects a
-profile by the stream's category and the room's energy:
+profile **by channel first**: a profile whose `match.channels` names the current
+login is the only kind that is a measurement of this room.
 
 | Profile | Match | Status |
 |---|---|---|
-| `just-chatting-large` | Just Chatting / IRL, busy or chaotic | **calibrated** (the corpus) |
-| `small-conversational` | Just Chatting / IRL, quiet or steady | **uncalibrated**: borrows the corpus numbers; only the documented energy conditioning moves them |
-| `gaming` | any other category | **uncalibrated**: borrows the corpus numbers; no cast/name-shout behaviour assumed |
+| `just-chatting-large` | channels `kaicenat`, `jasontheween` | **calibrated** (the corpus) |
+| `generic` | any channel without a profile of its own | a **conservative prior**, not a measurement: shorter, quieter, fewer caps and stretches than the corpus |
+| `small-conversational`, `gaming` | kept for their notes | resolve to the prior until they have a snapshot |
 
-An uncalibrated profile invents nothing. It says so in the diagnostics panel,
-and it is replaced the moment a recorded session from the target channel is
-appended to it with `analyse-corpus.cjs --session <file> --profile <id> --write`.
+An unmeasured channel no longer borrows the Kai Cenat numbers. It is replaced
+the moment a recorded session from the target channel is appended to a profile
+that lists the channel, with `analyse-corpus.cjs --session <file> --profile <id> --write`.
 **That dataset is worth more than any amount of generic Twitch chat.**
 
 ### What was deliberately discarded
@@ -302,246 +304,281 @@ dump, never claims.
 
 ### Ingest
 
-Every line is tagged `streamer`, `us` or `viewer` (broadcaster badge first, then
-login). Lines carry the emote codes that rendered in them. Identity is
-author+text, remembered well beyond the retained window so a pruned line cannot
-come back as new. The first read of a chat view is a **backlog**, not a burst: it
-is spread over the previous two minutes and starts no reaction.
+Every line arrives with Twitch's own identity when the page's props can be
+reached (ARCHITECTURE.md §4): message id, server timestamp, login, user id,
+badges, historical flag, reply parent, deleted flag. The room keys lines by id;
+a line with no id is keyed by author+text and marked `identity: "dom"`. Every
+line is tagged `streamer`, `us` or `viewer` (broadcaster badge first, then
+login). Historical scrollback never starts a reaction. Deleted lines drop out.
+
+### Claims and echoes
+
+`claim()` records what one of our logins is about to post. When that login's
+line comes back through the scrape it is matched against the pending claim:
+`verified` (the line inherits the plan, slot and anchor), `mismatch` (the claim's
+text with other text attached: a send-integrity failure), or `unclaimed` (typed
+by hand). Claims that never echo expire after 25 s and count as unverified.
 
 ### Derived state
 
-`energy()` (quiet / steady / busy / chaotic from messages per second over 30 s),
-`topics()`, `saturation()`, `openQuestions()`, `questionRatio()`, `ourShare()`,
-`latestRealLine()`, `activeChatterNames()` — as before.
+`state()` is the compact view the planner and the prompt both read: energy
+(quiet / steady / busy / chaotic from messages per second over 30 s), reaction
+phase and salience, active chatters, our share, topics, open questions,
+covered concepts, saturation, question ratio.
 
-New: `sinceRealMs()`, `sinceStreamerMs()`, `noveltyOf(text)` (word-set overlap
-with the previous ten lines), `realLinesSince(cursor)`, `mentionedRecently(login)`,
-`recentTargets()`, `streamerAnswered(author)`, `observedEmotes()`.
+For the model: `snapshotLines(n)` opens a fresh session epoch;
+`eventsSince(seq, limit)` is the delta after the model-seen cursor, with older
+lines summarised as a count. Nothing is listed twice; the old `digest()` and
+`verbatim()`, which printed the same six lines in two places, are gone.
+
+For the planner: `recentRealLines()` with ids are the anchor pool;
+`anchorsUsed()` is the set of real lines our recent messages already responded
+to; `realLinesSince(cursor)` and `isLowInformation()` feed semantic staleness.
 
 ### Reaction phase
 
-The knowledge base's reaction chain (trigger, spike, elaboration, pile-on, decay,
-callback) has a runtime representation. An **event** starts when several real
-viewers react within five seconds at well above the baseline rate, or when one
-real line is salient enough by itself (caps, stretching, `!!`/`??`, disbelief
-words, an emoji cluster, novelty). The streamer's own line is the trigger, not
-part of the crowd. Most lines are neither, and most chat stays ordinary.
+An **event** starts when several real viewers react within five seconds at well
+above the baseline rate, or when one real line is salient enough by itself. The
+streamer's own line is the trigger, not part of the crowd.
 
 ```
 phase = idle | spike (0–8 s) | elaboration (8–25 s) | decay (25–60 s)
 ```
 
-`reaction()` also reports salience, how many messages (anyone's) and how many of
-ours have followed the event, and whether the pile-on allowance has been used.
+`decisiveVersion` bumps on a loud real line, a streamer correction, or a
+reaction starting; candidates check it (§11).
 
 ### Duplicate detection
 
-Against the whole room, cheapest first:
+Against the whole room, cheapest first, unchanged in substance:
 
 | Level | Test | Applies to |
 |---|---|---|
-| exact | identical once stretching and punctuation are stripped | see below |
+| exact | identical once stretching and punctuation are stripped | our own side within 90 s, anyone within 20 s, for one- or two-word candidates; everyone otherwise |
 | near-text | word-set Jaccard ≥ 0.6 | both sides ≥ 3 words |
 | semantic | content-word Jaccard ≥ 0.5 | both sides ≥ 3 content words |
 | paraphrase | local fingerprint cosine ≥ 0.6 | longer messages and questions only |
 | conversational | concept overlap ≥ 0.5 | between two questions only |
 | intent repeat | `ask_streamer` / `ask_chat` / `request` / `topic_change` inside our last six | our own side |
 
-**Short reactions are not sentences.** For a one- or two-word candidate the
-exact test only counts our own side within ninety seconds, or anyone within
-twenty seconds. A real viewer's "lol" from a minute ago does not block ours;
-`LOL` is the commonest exact message in the corpus and a room says it many times
-a minute.
-
 **Pile-on is convergence, not cloning.** During a spike or elaboration, one
-account may echo a real viewer's short token exactly, once per event (`pileOn`
-option, marked used). A second echo of the same token, or an echo of our own side,
-is a duplicate. Most events never produce a pile-on: the plan chooses `echo` for
-roughly a third of spike turns and only when a real viewer's short token exists.
+account may echo a real viewer's short token exactly, once per event.
 
-**The local fingerprint** hashes stemmed content words and their character
-trigrams into a 256-dimensional vector; cosine similarity survives word order,
-inflection and one substituted word. It costs about ten microseconds, needs no
-model, no download and no native code, and is never applied to reflexes.
-Neural embeddings were evaluated and rejected for this build: the smallest
-usable sentence model is ~23 MB quantised plus an ONNX runtime, ~100 MB resident,
-and tens of milliseconds per call in WASM — none of which the packaging or the
-latency budget justifies for the paraphrase family the trigram vector already
-catches.
+`isQuestion()` no longer treats every line opening with "u" / "you" / "is" /
+"do" as a question; it needs a question-shaped continuation. The old rule
+labelled half of all address as questions and reported them back to the model
+as "questions already asked".
 
----
+## 8. Cadence, not opportunity
 
-## 8. Opportunity, not interval
+The scheduler used to score an "opportunity" on every tick and then ask the
+model, separately, whether a viewer would type. Both said no often enough that
+79–95% of ticks ended for free and a quarter of the paid calls came back
+`(nothing)`. Then one tick drove ingest, generation and dispatch together,
+which left the interval still reading as "check whether we should maybe
+speak" — a saturated beat stopped the clock rather than changing the plan.
 
-The scheduler used to think "timer expired → we should probably manufacture a
-message". It now thinks "something changed, or enough time elapsed → there is an
-opportunity to consider one → cheap logic decides whether anyone should speak".
+Now there are three loops with three clocks, and only one of them is the
+operator's setting.
 
-`scoreOpportunity()` in `plan.ts` is small and additive, every term testable:
+| loop | cadence | responsibility |
+|---|---|---|
+| room | 250 ms floor, event-driven downstream | ingest, StreamState, topics, facts, questions, reaction phase, energy, saturation, candidate invalidation, refill evaluation. Never calls the model. |
+| generation | triggered by room events, sends, batches and starvation; 300 ms heartbeat | keep enough fresh valid candidates that the send loop never waits on Claude. Single-flight. |
+| send | `minInterval`–`maxInterval` | one message per interval, across the whole fleet |
 
-| Signal | Effect |
-|---|---|
-| a due turn in a live room | base 0.30 (the threshold is 0.25) |
-| streamer typed or spoke within 30 s | +0.35 |
-| a real viewer's line within 45 s | +0.10 to +0.35 by novelty |
-| spike / elaboration / decay | +0.20 to +0.40 by salience / +0.15 / −0.15 |
-| the room already reacted (≥ 6 messages, ≥ 1 ours) | −0.25, **hold** |
-| our share of the last twelve above 85% | up to −0.10, **hold** |
-| we spoke less than half an interval ago | −0.20 |
-| quiet room, nothing new since our last message | capped at 0.05 until min(45 s, 4 × interval) has passed, **hold**; after that capped at the base and every hold released |
+### What the room means, and what the clock does about it
 
-A **hold** is a deliberate reason to stay silent. Everything else is a
-discouragement: it lowers the score without being allowed to switch the room
-off, so a turn that nothing is holding is worth at least the base. The
-distinction exists because without it a fleet that is most of a small channel
-scored 0.30 − 0.10 (share) = 0.20 on every turn and stopped speaking for good.
+`assessRoom()` reads the room once and returns both readings:
 
-A quiet room with nothing new gets no conversation invented for it; a long
-silence in a small room is eventually broken, because in a small chat a long
-silence is conspicuous. A spike scoring ≥ 0.6 before any of our accounts has
-reacted justifies **one burst turn** before the interval — one per event, never
-sooner than half an interval after our last message. Normal mode stays
-conservative.
+| Signal | adaptive | strict |
+|---|---|---|
+| a real person typed within 45 s (or 4 × the interval) | active | — |
+| the streamer typed or spoke within 60 s | active | — |
+| a spike or elaboration is running | active | — |
+| the room already reacted (≥ 8 messages, ≥ 3 ours) | hold | `avoid.currentBeat`: no reflex, no echo, the beat's line leaves the anchor pool, the batch takes another thread |
+| the topic has been worked over | (content only) | `avoid.topic`: the prompt is told to move on; no question is forced in its place |
+| our share of the last twelve above 85% | hold, until real people have been quiet for the patience window | `avoid.preferMove` |
+| nothing new since our last message | hold, for at least 45 s (8 × the interval), then one message breaks the silence | — |
 
----
+**Adaptive** is the realism-first mode: the room may pause the clock, and the
+panel says so as "Adaptive hold — room already reacted". **Strict** is the
+cadence-first mode: the same finding re-aims the batch and the clock keeps
+running, and the panel says "Room: current beat saturated · choosing another
+thread" next to "Send: next send in 1.2s". A semantic condition is never a
+strict send blocker; the hard blockers are auto mode off, no slots, no
+signed-in slot, no chat read yet, `minChatters`, a provider that is both
+unavailable and has left the buffer empty, an empty buffer, no eligible
+account, Twitch's own refusal, and a send-integrity failure.
 
-## 9. The message plan
+### The anchor
 
-Built locally before the model call (`buildPlan()` in `plan.ts`). It fixes what
-kind of chat act fits and leaves the wording to the model. It contains no words
-the message must use.
+The interval anchors to the message that **landed**, never to the start of a
+turn, of generation or of composer probing. The clock sets a landing target
+(`landed + min + rand(max − min)`) and starts the next attempt one measured
+dispatch median early, so probing and typing sit inside the gap rather than on
+top of it. The lead is capped at the interval floor — the largest value that
+can never pull an attempt earlier than the message that just landed. Capped at
+half that, a 900 ms composer against a 1–2 s setting measured 1.93 s mean; at
+the floor it measures 1.52 s, the same as a 100 ms composer.
+
+### Starvation
+
+If the send clock comes due with nothing valid: one refill request is started
+or refocused (never one per starved slot), the panel says "Waiting for
+candidates", the clock re-tests every 40 ms and sends the moment a candidate
+lands. Episodes and their duration are counted (`starvation`, `starvationMs`,
+`starvationMaxMs`) so the batch size and refill threshold can be judged.
+
+### Measured (`npm run bench:cadence`, strict 1–2 s, 16 accounts, fake Twitch)
+
+| room | composer | mean | p50 | p95 | inside 1–2 s | starvation | calls / message |
+|---|---|---|---|---|---|---|---|
+| active | ideal (120 ms) | 1.52 s | 1.50 s | 1.98 s | 97.7% | 1 episode | 0.36 |
+| active | realistic (300–800 ms) | 1.56 s | 1.54 s | 2.12 s | 86.3% | 1 episode | 0.38 |
+| reacted | ideal | 1.56 s | 1.56 s | 1.98 s | 96.3% | 1 episode | 0.41 |
+| dead | ideal | 1.64 s | 1.58 s | 2.28 s | 90.4% | 3 episodes | 0.66 |
+
+In the same reacted room, adaptive posts 10.0/min against strict's 38.4/min,
+with 89 semantic holds all reading "room already reacted" and 112 strict
+reroutes on the other side of the switch. The residual outside the band with a
+realistic composer is that composer's own variance (±250 ms around its median),
+which cannot be predicted before committing to a send; the mean does not drift.
+
+## 9. The batch plan
+
+Built locally before the model call (`buildBatch()` in `plan.ts`): four to
+eight plans, at most one per account while accounts are free, coordinated
+through the shared room so they respond to different things.
 
 ```
-speaker         amberyourfav
+planId          p1k
+login / slot    amberyourfav / 5
 act             reflex | echo | reaction | observation | reply | question | plain
+anchor          the real line this responds to (id, text, streamer|viewer), or none
 target          streamer | viewer (named) | room | none
-relation        close | moderate | loose        (spike forces close)
 lengthClass     one | short | medium | long     + a target word count
-questionAllowed only when act = question
-phase / energy  from the room
 casing          natural | lower | caps | mixed
-stretch         yes / no
-punctuation     none | natural
-emoji           none | optional | cluster
-emotes          the observed codes it may use; emoteOnly when the whole line is one
-echoOf          the real viewer's token, for a convergence message
-situation       tags for lexicon retrieval, plus avoid:<slang this persona used>
-versions        room, decisive, grounding, cursor — for the staleness gate
+stretch / punctuation / emoji / emotes / emoteOnly / echoOf   as before
+freshness       moment (8 s) | beat (25 s) | topic (60 s) | ambient (90 s)
+expiresAt       createdAt + the freshness TTL
+versions        room, decisive, grounding, cursor — for invalidation
 ```
+
+### Coordination
+
+- **Anchors are distinct.** Real lines our recent messages already responded
+  to are excluded (`anchorsUsed`); each reply or reaction in a batch takes a
+  different line; the streamer's freshest line is preferred for reactions.
+- **One question at most**, and none when the room's question ratio is high,
+  the topic is saturated, the ledger already answers the latest question, our
+  own side asked within the last eight of our messages, or viewers have open
+  questions (three times in four). It goes to the persona most inclined to ask
+  that has not asked in four minutes.
+- **Replies** go to the persona who was mentioned, else the one most inclined
+  to talk to chat.
+- **Spike**: half the batch is reflexes that may converge on the event, one may
+  echo a real viewer's short token, the rest elaborate. Elaboration: an
+  observation, a reaction, a reply, then plain remarks. Idle or decay: react to
+  the streamer if fresh, reply to a viewer if one said something addressable,
+  maybe one question, then reactions, observations and plain remarks.
+- **Accounts are the roster**: most idle and most talkative first, and only
+  those that will be off their cooldown by the time the batch could arrive.
 
 ### Surface style is empirical
 
-Every dimension is **sampled from the active profile's measured distribution**,
-then conditioned. The numbers in the JSON are measurements; the conditioning is
-policy, written in one place so it can be read and tested:
-
-| Dimension | Base | Conditioning |
-|---|---|---|
-| length | the profile's word-count histogram | spike → 75% one word, nothing over three; elaboration → mid-lengths ×1.5; quiet → longer (SEMANTIC_CHAT §1.8/§2.8); busy → tail cut; persona verbosity; questions and replies rarely one word |
-| casing | caps 38 / lower 36 / mixed 25 | persona `capsBias`; spike × (1 + salience); questions, plain remarks, replies and quiet rooms lean lowercase; long messages rarely caps; one-word slightly more caps; "mixed" (shift slipped mid-word) only on a hot message, 10% of caps |
-| stretching | 26% | persona habit; spike ×1.6; quiet ×0.6; questions ×0.3 |
-| punctuation | 5% | questions carry `?` about as often as the corpus (≈ 2.1 / 4.8); persona avoidance |
-| emoji | 12% | persona `emoteUsage`; spike/elaboration ×1.4; questions ×0.3; two emoji in this persona's last two messages ×0.25; our realised session rate above 1.5× reference ×0.5; a cluster only in a salient spike |
-| emote-only | 7% | only when codes have been observed here; spike ×2; recent codes preferred |
-| question | 4.8% question-shaped | `questionBias × 0.2` (quiet ×0.35); never in a spike, never on a saturated topic, never when the room's question ratio is above 25%, never within four minutes of this persona's last question, never when the ledger already answers the room's latest question |
-| target | none 45 / room 20 / streamer 20 / viewer 15 | a mention of this account ×4 for viewer; three streamer-directed messages in a row from our side ×0.3 for streamer; spike doubles untargeted |
-
-The plan is rendered as a few short instruction lines with no percentages the
-model could hit literally ("one word", "all lowercase; no stretched letters; no
-punctuation; no emoji", "a reflex. No thought between the moment and typing.
-Nothing clever").
-
-Measured plan output, 3000 samples per condition (`npm run simulate:behaviour`):
-
-| Condition | 1 word | ≤ 3 | ≥ 8 | mean | caps | lower | question | emoji | stretch |
-|---|---|---|---|---|---|---|---|---|---|
-| corpus reference | 53.6% | 77% | 5.4% | 2.56 | 38.4% | 36.3% | 4.8% | 12.4% | 26.4% |
-| steady, idle | 45.9% | 71.6% | 6.8% | 2.98 | 35.7% | 38.2% | 5.2% | 10% | 19.7% |
-| spike | 75.8% | 100% | 0% | 1.29 | 43.9% | 31.2% | 0% | 16.3% | 26% |
-| quiet | 29.4% | 52.8% | 15% | 4.15 | 20.5% | 52.7% | 8.9% | 7.4% | 10.5% |
-
-The old `sampleLength()` produced 35.9% one-word, 61.8% at three or fewer, 12.1%
-at eight or more, mean 3.75 — long against the corpus before any gate touched
-it.
+Every dimension is sampled from the active profile's measured distribution and
+conditioned on energy, phase, act and persona, exactly as before (length
+buckets, casing, stretching, punctuation, emoji, emote-only). The plan is
+rendered as one compact line per plan with no percentages the model could hit
+literally: `p1k · as amberyourfav · react — a viewer said "the lighting is way
+better" · 2 words · lowercase, no punctuation, no emoji, not a question`.
 
 ### Intent is derived, never asked
 
 The behaviour class is the pre-generation `act` plus a deterministic
-post-generation classification of the text (`deriveIntent()`): a question is
-`ask_chat` or `ask_streamer` by target and wording, emoji-only is
-`emote_reaction`, an echo is `pile_on`, an imperative is `request`, two words is
-`react`, a plain remark is `observation`. It exists for repetition control and
-diagnostics and is never shown to the model as something to produce.
-
----
+post-generation classification of the text (`deriveIntent()`), used for
+repetition control and diagnostics only.
 
 ## 10. Prompt assembly
 
-**System block** = the compiled core (A + B above). Unchanged between messages,
-cached by the bridge.
+**System block** = `RUNTIME_CORE.md` + the community notes, verbatim. Fixed for
+the life of a worker.
 
-**User block**, built in `buildPrompt()`:
+**User block**, built by `buildBatchPrompt()`, in one of two shapes:
 
-1. `You are <login>, one viewer in the Twitch chat for <channel>. Type the one
-   message you would type right now, or decide you would type nothing.`
-2. `You in particular: <three strongest traits>.` plus a habits line when one
-   is pronounced.
-3. StreamState brief: title/category, the freshest spoken line, at most four
-   established facts, a recent title/category change.
-4. The latest real line, quoted verbatim with a coarse age; the streamer version
-   adds *"That is fact about this stream. If it corrects something chat is
-   saying, that bit is dead."*
-5. Energy brief, plus the reaction phase when there is one.
-6. `room.digest()` and the last eight lines, our own tagged
-   `[one of your accounts]`.
-7. This persona's own last two messages, not to be repeated in words or shape.
-8. `This message:` — the plan lines, plus *"Say one thing. Never repeat,
-   rephrase or re-ask anything above. Never explain."*
-9. Retrieved lexicon lines, when any.
-10. `Reply with the message text only, exactly as it would appear in chat. No
-    label, no quotes, no explanation. If a real viewer would type nothing at this
-    moment, reply with exactly: (nothing)`
+- **snapshot** — opens a fresh session epoch (or serves Direct mode, which has
+  no session): the channel and its last fourteen lines.
+- **delta** — continues a session: only the lines after the model-seen cursor,
+  at most forty, older ones as `(N older lines skipped)`.
 
-`parseMessage()` takes the first non-empty line, strips a legacy
-`<intent> |` label if one comes back out of habit, strips quotes, and returns
-null for any declining phrase.
+Then, in both shapes: the compact state (stream title and category, energy and
+phase, the streamer's freshest spoken line, at most four established facts,
+open questions not to re-ask, a recent title change); our accounts' recent
+lines; the emote codes that exist here (or "use none"); retrieved lexicon lines
+when any; the plans, one line each; and the output spec:
+
+```
+Return JSON only, no prose: {"candidates":[{"planId":"…","text":"…"}]}
+with one entry per plan, text exactly as it would appear in chat.
+```
+
+`parseBatch()` tolerates fences and stray prose around the JSON, is strict
+about the shape inside it, drops entries for unknown plans, strips wrapping
+quotes, caps at 500 characters, and counts any attempt to decline as
+`declined` rather than a message.
 
 ### Size
 
-| | System | User | Per call |
-|---|---|---|---|
-| before this pass | 35,616 chars, ~8.9k tokens | ~2,600 chars, ~640 tokens | ~9.5k tokens |
-| after | 11,420 chars, ~2.9k tokens | ~1,650–2,000 chars, ~410–500 tokens | ~3.3k tokens |
+| | Before this pass | After |
+|---|---|---|
+| system | 11,420 chars, ~2.9k est. tokens | ~4.2k chars, ~1.05k est. tokens |
+| user, one message | 1,950–3,200 chars | — |
+| user, snapshot batch of 6 | — | ~2,000–2,600 chars |
+| user, delta batch of 6 | — | ~1,200–2,000 chars |
+| real prompt as the CLI reports it | 6.3k tokens per message | see §14 |
 
-Measured on the offline harness with `chars / 4`; the bridge reports exact counts
-live.
+## 11. Candidate buffer, invalidation and the safety nets
 
----
+Generation is decoupled from sending. Candidates wait in `CandidateBuffer`
+(`candidates.ts`) and the room clock takes one per interval. A refill starts
+when the valid depth falls to `refillDepth` (2, or enough to cover one p95
+model call at the configured cadence). A failed candidate never triggers a
+model call by itself.
 
-## 11. Post-generation gates
-
-In order. Every drop is logged with its reason and counted by kind.
+### Intake (at generation)
 
 | Gate | Rule | Outcome |
 |---|---|---|
-| declined | `(nothing)`, `silence`, `skip`, `pass` | stayed quiet |
-| stale (grounding) | `stream.groundingVersion` changed since the plan | dropped instantly |
-| stale (decisive) | `room.decisiveVersion` changed: a loud real line, a streamer correction, a reaction starting | dropped instantly |
-| stale (informative) | ≥ 3 informative real lines arrived, or ≥ 8 low-information ones (≥ 12 for a reflex/echo) | dropped |
 | vocabulary | excluded term stripped; < 60% left | dropped |
 | emotes | any emote-shaped token not observed in this channel stripped | trimmed |
 | emoji control | same emoji as this persona's last two messages stripped; emoji against a no-emoji plan stripped when our realised rate is above 1.5× reference | trimmed |
-| answered question | a question whose primary concept the ledger already answers | dropped, fact named |
-| duplicate | the levels in §7, with the pile-on allowance for `echo` plans | dropped |
+| in-batch duplicate | two plans came back with the same text | second dropped |
 | over-composed | ≥ 6 words against a one-word plan, ≥ 9 against short, ≥ 16 against medium | dropped |
 
-No repair call is ever made. A dropped candidate re-arms quickly (three misses,
-then a full interval), so a hole in chat is never longer than the setting.
+### Invalidation (in the room loop, when the room or the buffer changed)
 
-Staleness is semantic rather than a message count: four new "lol"s do not
-invalidate a reflex; one streamer correction invalidates anything.
+| Reason | Rule |
+|---|---|
+| expired | past the freshness TTL |
+| account-unavailable | the account signed out |
+| grounding-changed | a streamer fact was established and this is a question, a streamer-directed line, or a reaction to the streamer |
+| moment-passed | a decisive line arrived and this reflex is older than 3 s (a reaction, 12 s) |
+| anchor-gone | the line it responded to was deleted |
+| answered / already-asked | the ledger answers the question, or a viewer asked the same thing |
+| stale-context | too many informative real lines since the plan (reply 6, observation and reaction 10, question 12, plain 16) |
+| duplicate | the room duplicate test (§7) now fails |
+| unknown-emote | an emote code that has not rendered here |
 
----
+Low-information lines never invalidate anything on their own.
+
+### Safety nets (at dispatch)
+
+The two checks that depend on the exact moment: a question the ledger now
+answers, and the room duplicate test against lines that arrived since the last
+prune. Both are expected to fire rarely; the buffer and the planner are what
+keep candidates alive, and post-generation rejection is measured as a share of
+generated candidates.
 
 ## 12. Measuring what reached Twitch
 
@@ -577,9 +614,11 @@ model (`npm run simulate:behaviour`, part A2):
 | reference | 53.6% | 77% | 5.4% | 2.56 | 38.4% | 36.3% | 5.4% | 4.8% | 26.4% | 12.4% |
 | realised | 39.4% | 73.4% | 4.1% | 2.84 | 26.1% | 73.9% | 2.8% | 7.3% | 14.2% | 5.0% |
 
-Cost in the same session: 1.17 model calls per sent message, ~4.1k input tokens
-per sent message, 9% silence, 6% dropped (stale 4, duplicate 11, paraphrase 4,
-over-length 0). Before this pass nothing about sent output was measured at all.
+Cost is batch-aware: model calls per sent message, prompt tokens per sent
+message (uncached input + cache writes + cache reads), cost per sent message,
+candidates per call, valid per call, sends per call, invalidations by reason,
+starvation (a dispatch slot that found the buffer empty), and the gap
+distribution between sends. See §14 for the replay figures.
 
 ---
 
@@ -612,18 +651,26 @@ uncalibrated.
 
 ## 14. Evaluation
 
-`npm run simulate:all` runs everything below from `dist/` (build first).
+`npm run test:pipeline` runs 61 checks from `dist/` (build first): message
+identity, echo verification, batch parsing, batch planning, candidate
+invalidation, the runtime prompt and profile selection, then three scheduler
+properties on a virtual clock with a fake model (p50 1.5 s, p95 2.7 s, the
+forensic baseline) and a fake Twitch: strict 1–2 s produces roughly one
+dispatch per interval with several sends per model call; a glued composer is
+caught as an integrity error on every occurrence; adaptive cadence stays quiet
+in a dead room while strict keeps talking.
 
-| Suite | Checks | What |
-|---|---|---|
-| `simulate` | 64 | the original guard suite against an uncooperative model: dedup, vocabulary, staleness, cost shape, room regressions, knowledge, provider routing, opportunity thinning |
-| `simulate:timing` | 26 | virtual-clock sessions: intervals honoured in a steady room, a dead room *not* filled at interval rate, one generation in flight (two in a spike), per-account timers |
-| `simulate:behaviour` | 140 | **A** plan distributions per condition and the realised sent distribution of a 40-minute session; **B** scenarios — streamer returns, establishes facts, viewer already asked, streamer corrects, gameplay failure spike, pile-on convergence, quiet period, topic change, semantic staleness, viewer joke, streamer answers, ambiguous slang, emote codes, over-composition; **C** fingerprint, intent derivation, identity, metrics warnings, profiles, opportunity, prompt size |
-| `test:corpus-overlap --self-test` | 1 | memorisation check: 4-word shingle overlap of generated messages against every corpus line |
+`npm run replay -- <session.jsonl>` replays a recording through the real
+pipeline. `npm run bench:chatter -- <session.jsonl> --configs …` does the same
+in real time against the real Claude Code worker, per effort and lean-prompt
+configuration. The forensic baseline (yonnajay 2026-09-07, 9 accounts, 1–2 s):
+4.36 model calls per sent message, 24.7% `(nothing)`, 32% post-gate drops,
+17.5% blocked sends, 1.1 sent per minute. The replay and benchmark results for
+the new architecture are recorded in `CHATTER_REDESIGN.md`.
 
-Scenario tests assert properties (no answered question re-asked, length class
-respected, no excluded vocabulary, no invented fact, the right phase, the right
-drop reason), never exact messages.
+Scenario tests assert properties (no answered question re-asked, one question
+per batch, distinct anchors, the right invalidation reason), never exact
+messages.
 
 ### Blind review
 
@@ -670,6 +717,14 @@ Recorded so they are not rediscovered.
 8. **Emote observation depends on the DOM shape** (`img.chat-image`, an
    `/emoticons/` src). A Twitch redesign silently empties the cache, which fails
    safe: no codes are offered.
+9. **Message identity depends on React internals.** The id, timestamp and login
+   are read from the chat line's fiber props. A Twitch redesign that renames
+   them silently drops the room back to author+text identity, which fails
+   safe but loses echo verification's precision. An anonymous IRC read
+   connection would remove the dependency; see CHATTER_FORENSICS.md §14.
+10. **Strict cadence in a dead room** asks the model for variety about nothing.
+    The duplicate gates hold, but the realised output narrows; that is the
+    operator's choice and is reported as such.
 
 ---
 

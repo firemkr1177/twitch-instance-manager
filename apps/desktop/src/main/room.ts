@@ -6,6 +6,12 @@
  * in different words within a few seconds. Everything about what has been said,
  * asked, joked about and covered now lives here, and every decision consults it.
  *
+ * Every line has an identity. Twitch's own message id and server timestamp
+ * come through the scraper when the page's props can be reached; a line that
+ * only had a display name and text is keyed by those and marked as such. The
+ * room never collapses two genuine messages into one because they happened to
+ * read the same, and it never re-admits a line it has already seen.
+ *
  * Nothing in this file calls a model. It is all deterministic bookkeeping, so
  * it can run on every tick and gate the expensive call rather than following it.
  */
@@ -13,14 +19,32 @@
 export type Speaker = "streamer" | "viewer" | "us";
 
 export interface RoomMessage {
+  /** Twitch's message id, or a `dom:` key when the page gave none. */
+  id: string;
+  /** Where the identity came from. */
+  identity: "twitch" | "dom";
+  /** Display name as rendered. */
   author: string;
+  /** Twitch login (lowercase) when known. */
+  login: string | null;
+  userId: string | null;
   text: string;
+  /** Twitch's server time when known, otherwise ingest time. */
   at: number;
   speaker: Speaker;
+  /** True for scrollback the page loaded, never a live event. */
+  isHistorical: boolean;
+  replyToId: string | null;
   /** Set for our own messages: the behaviour class derived after generation. */
   intent?: string;
   /** Slot that posted it, for our own messages. */
   slot?: number;
+  /** The plan the message came from, for our own messages. */
+  planId?: string;
+  /** The real line our message was anchored to, if any. */
+  anchorId?: string;
+  /** How our own line matched what we intended to send. */
+  integrity?: "verified" | "mismatch" | "unclaimed";
   /** Emote codes that rendered as images in this line, when the DOM said so. */
   emotes?: string[];
   /** Monotonic sequence number, so "what arrived since" is a comparison. */
@@ -28,24 +52,65 @@ export interface RoomMessage {
 }
 
 export interface IngestRow {
+  id?: string;
+  identity?: "twitch" | "dom";
+  at?: number;
   author: string;
+  login?: string;
+  userId?: string;
   text: string;
   isBroadcaster?: boolean;
+  isHistorical?: boolean;
+  deleted?: boolean;
+  replyToId?: string;
   emotes?: string[];
-  /** Twitch does not expose one; the app stamps ingest time. Tests may set it. */
-  at?: number;
+}
+
+/** Text we decided to send, waiting for Twitch to echo it back. */
+export interface Claim {
+  id: string;
+  login: string;
+  slot: number;
+  text: string;
+  intent: string;
+  planId: string | null;
+  anchorId: string | null;
+  at: number;
+  seq: number;
+}
+
+/**
+ * What the room found when one of our own logins produced a line.
+ *
+ *   verified   the line equals a pending claim: the send is confirmed
+ *   mismatch   the line contains a pending claim's text with other text
+ *              attached, or a pending claim of ours came back different:
+ *              a send-integrity failure, never a success
+ *   unclaimed  our login posted something we never claimed (the operator
+ *              typed by hand, or a claim already expired)
+ */
+export interface IntegrityEvent {
+  kind: "verified" | "mismatch" | "unclaimed";
+  login: string;
+  slot: number | null;
+  expected: string | null;
+  actual: string;
+  messageId: string;
+  claimId: string | null;
+  claimAgeMs: number | null;
+  at: number;
 }
 
 /** How far back "recent" reaches for topic and repetition purposes. */
 const RECENT_MS = 4 * 60 * 1000;
 /** Hard cap on retained history. */
-const LIMIT = 250;
+const LIMIT = 300;
 /** Seen-key memory, so pruned lines cannot be re-ingested from a scrape. */
-const SEEN_LIMIT = 4000;
-/** How many messages the digest quotes verbatim. */
-const VERBATIM = 10;
-/** How far into the past the initial scrollback is assumed to stretch. */
+const SEEN_LIMIT = 6000;
+/** How far into the past a DOM-keyed initial scrollback is assumed to stretch. */
 const BACKLOG_SPREAD_MS = 2 * 60 * 1000;
+/** A claim that never echoed back is forgotten after this long. */
+const CLAIM_TTL_MS = 25_000;
 /** A streamer line that denies, corrects or answers: decisive for staleness. */
 const CORRECTION = /\b(no|not|nah|nope|never|isnt|isn't|aint|ain't|wasnt|wasn't|didnt|didn't|dont|don't|wrong|actually|nothing|stop)\b/i;
 
@@ -77,8 +142,8 @@ const STOPWORDS = new Set(
  * with you" and "did you go alone or with friends" both come out as the company
  * concept despite sharing almost no words. It is deliberately small and it is
  * only the safety net — the primary defence against saying the same thing twice
- * is that the model is shown what has already been covered and told not to
- * repeat it. The trigram fingerprint below catches the paraphrases this misses.
+ * is that the planner never puts the same question in a batch twice and the
+ * model is shown what has already been covered.
  */
 const CONCEPTS: Record<string, string[]> = {
   company: ["who", "with", "alone", "friends", "solo", "together", "anyone", "family", "guys", "bring"],
@@ -103,16 +168,24 @@ export const contentWords = (text: string): string[] =>
     .map((word) => word.replace(/([a-z])\1{2,}/g, "$1"))
     .filter((word) => word.length > 1 && !STOPWORDS.has(word));
 
-/** True for anything shaped like a question, with or without a question mark. */
+/**
+ * True for anything shaped like a question.
+ *
+ * A question mark, "or nah", or a question word at the start. A bare "u" /
+ * "you" opener used to count too, which labelled half of all address ("u
+ * good", "you got this") as questions; it now needs a question-shaped
+ * continuation.
+ */
 export function isQuestion(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.includes("?")) return true;
   if (/\bor\s+(nah|not|what)\b/i.test(trimmed)) return true;
   // A leading vocative ("chat what game is this") does not stop it being one.
   const bare = trimmed.replace(/^(chat|bro|yo|wait|so|ok|hey|guys|streamer)[,\s]+/i, "");
-  return /^(who|what|whats|when|where|why|how|which|is|are|was|were|do|does|did|can|could|will|would|any|anyone|u |you )\b/i.test(
-    bare,
-  );
+  if (/^(who|what|whats|when|where|why|how|which)\b/i.test(bare)) return true;
+  if (/^(is|are|was|were|do|does|did|can|could|will|would|any|anyone)\s+\S+\s+\S+/i.test(bare)) return true;
+  return /^(u|you)\s+(good|ok|okay|there|alive|seen|know|think|got|gonna|going|playing|streaming|coming|back)\b/i.test(bare) &&
+    /\b(tho|though|or|rn|yet|today|tonight|ever|still)\b/i.test(bare);
 }
 
 /** Which concepts a message touches. */
@@ -133,13 +206,8 @@ export function conceptsOf(text: string): Set<string> {
 }
 
 /**
- * The one concept a question is mainly about.
- *
- * The concept map is coarse — "did you go alone or with friends" touches
- * `location` through "go" as well as `company` — so a ledger lookup against
- * every concept a question brushes would close questions that were never
- * answered. The question word decides where there is one; otherwise the
- * concept with the most markers.
+ * The one concept a question is mainly about. The question word decides where
+ * there is one; otherwise the concept with the most markers.
  */
 export function primaryConcept(text: string): string | null {
   const lower = text.toLowerCase();
@@ -164,15 +232,7 @@ export function primaryConcept(text: string): string | null {
   return best;
 }
 
-/**
- * Overlap as a share of everything either message used.
- *
- * The denominator was `Math.min(a.size, b.size)`, which is the overlap
- * coefficient rather than Jaccard: a one-word message scored a perfect 1.0
- * against any longer line that happened to contain that word, so "rip" was an
- * exact duplicate of "rip flowers need a whole bouquet" and almost every short
- * reaction was thrown away after it had already been paid for.
- */
+/** Overlap as a share of everything either message used (Jaccard). */
 const jaccard = (a: Set<string>, b: Set<string>): number => {
   if (a.size === 0 || b.size === 0) return 0;
   let shared = 0;
@@ -182,8 +242,7 @@ const jaccard = (a: Set<string>, b: Set<string>): number => {
 
 /**
  * Emoji survive this deliberately. Stripping them would flatten every
- * emote-only message to the empty string, and empty compares equal to empty —
- * every reaction emoji would then look like an exact duplicate of every other.
+ * emote-only message to the empty string, and empty compares equal to empty.
  */
 export const normalise = (text: string): string =>
   text
@@ -195,18 +254,6 @@ export const normalise = (text: string): string =>
 
 // --- local semantic fingerprint -------------------------------------------------
 
-/**
- * A cheap local semantic representation for longer messages and questions.
- *
- * Content words are stemmed crudely and hashed as character trigrams into a
- * small dense vector; cosine similarity between two vectors survives word
- * order, inflection ("enjoyed"/"enjoy") and one substituted word, which is
- * exactly the paraphrase family the concept map cannot see. It costs
- * microseconds, needs no model, no download and no native code.
- *
- * It is never applied to short reactions: two people typing "lol" or "W" are
- * a crowd, not a duplicate. Exact matching handles those separately.
- */
 const FP_DIMENSIONS = 256;
 
 const stem = (word: string): string =>
@@ -214,6 +261,12 @@ const stem = (word: string): string =>
     .replace(/(able|ing|edly|ed|ies|es|s|ly|er)$/i, "")
     .replace(/'/g, "");
 
+/**
+ * A cheap local semantic representation for longer messages and questions:
+ * stemmed content words hashed as character trigrams into a small dense
+ * vector. Cosine similarity survives word order, inflection and one
+ * substituted word. Never applied to short reactions.
+ */
 export function fingerprint(text: string): Float32Array | null {
   const words = contentWords(text).map(stem).filter((w) => w.length > 1);
   if (words.length === 0) return null;
@@ -221,7 +274,6 @@ export function fingerprint(text: string): Float32Array | null {
   for (const word of words) {
     const padded = ` ${word} `;
     for (let i = 0; i + 3 <= padded.length; i += 1) {
-      // FNV-1a over the trigram.
       let hash = 0x811c9dc5;
       for (let k = i; k < i + 3; k += 1) {
         hash ^= padded.charCodeAt(k);
@@ -230,8 +282,6 @@ export function fingerprint(text: string): Float32Array | null {
       const slot = hash % FP_DIMENSIONS;
       vector[slot] = (vector[slot] ?? 0) + 1;
     }
-    // Whole-word feature, weighted so a shared word counts more than a
-    // shared trigram.
     let whole = 0x811c9dc5;
     for (let k = 0; k < word.length; k += 1) {
       whole ^= word.charCodeAt(k);
@@ -258,20 +308,9 @@ export function cosine(a: Float32Array, b: Float32Array): number {
   return dot / Math.sqrt(na * nb);
 }
 
-/**
- * Similarity above which two longer messages say the same thing. Set from
- * the pairs in `simulate-behaviour.cjs`: paraphrases with a shared root land
- * around 0.6–0.7, unrelated observations under 0.2.
- */
 export const FINGERPRINT_THRESHOLD = 0.6;
 
-/**
- * Intents that take a conversational turn, rather than react to one.
- *
- * Two people reacting, joking or hyping about the same moment is a crowd
- * behaving normally. Two people asking the streamer something in quick
- * succession is an interview.
- */
+/** Intents that take a conversational turn, rather than react to one. */
 const SATURATING_INTENTS = new Set(["ask_streamer", "ask_chat", "request", "topic_change"]);
 
 export type DuplicateLevel = "exact" | "near-text" | "semantic" | "paraphrase" | "conversational";
@@ -301,15 +340,12 @@ export type Phase = "idle" | "spike" | "elaboration" | "decay";
 
 export interface ReactionState {
   phase: Phase;
-  /** When the current event fired, or null when idle. */
   eventAt: number | null;
-  /** 0–1 how big the event looked. */
+  /** The line that triggered it, when a line did. */
+  eventId: string | null;
   salience: number;
-  /** Messages (anyone's) since the event fired. */
   reactions: number;
-  /** Our own messages since the event fired. */
   ourReactions: number;
-  /** Whether one of our accounts has already echoed a viewer's token this event. */
   pileOnUsed: boolean;
 }
 
@@ -317,40 +353,51 @@ const SPIKE_MS = 8_000;
 const ELABORATION_MS = 25_000;
 const DECAY_MS = 60_000;
 
-/** Emote codes the room has actually rendered, with when. */
 export interface ObservedEmote {
   code: string;
   count: number;
   lastSeenAt: number;
 }
 
+/** A compact, model-facing description of the room's state. */
+export interface RoomState {
+  energy: Energy;
+  phase: Phase;
+  salience: number;
+  activeChatters: number;
+  ourShare: number;
+  topics: string[];
+  openQuestions: string[];
+  coveredConcepts: string[];
+  saturated: boolean;
+  questionRatio: number;
+}
+
 export class Room {
   private messages: RoomMessage[] = [];
   /** Text we have already decided to send, before Twitch confirms it. */
-  private claimed: RoomMessage[] = [];
-  /**
-   * author+text keys already ingested, kept well beyond the retained window.
-   * Twitch exposes no message id, and a line that has been pruned from
-   * `messages` must not come back as new on the next scrape.
-   */
+  private claims: Claim[] = [];
+  /** Identity keys already ingested, kept well beyond the retained window. */
   private seen = new Map<string, true>();
+  private byId = new Map<string, RoomMessage>();
   private seq = 0;
+  private claimCounter = 0;
   /** Bumped on every ingested line. */
   private _version = 0;
   /**
    * Bumped only when something that changes the meaning of the moment
-   * arrives: any streamer line, or a real line salient enough to be an event.
-   * Four low-information emotes do not move this; one correction does.
+   * arrives: a loud real line, a streamer correction, or a reaction starting.
    */
   private _decisiveVersion = 0;
   private lastRealAt: number | null = null;
   private lastStreamerAt: number | null = null;
-  private event: { at: number; salience: number; seqAt: number; pileOnUsed: boolean } | null = null;
+  private event: { at: number; id: string | null; salience: number; seqAt: number; pileOnUsed: boolean } | null = null;
   private emotes = new Map<string, ObservedEmote>();
-  /** Who mentioned whom, newest last. Lightweight social state. */
   private mentions: { from: string; to: string; at: number }[] = [];
-  /** Fingerprints cached by normalised text so repeated checks are free. */
   private fingerprints = new Map<string, Float32Array | null>();
+  private integrityQueue: IntegrityEvent[] = [];
+  private lastSpokeBySlot = new Map<number, number>();
+  private lastSpokeByLogin = new Map<string, number>();
 
   constructor(private broadcaster: string) {}
 
@@ -366,7 +413,56 @@ export class Room {
     return this._decisiveVersion;
   }
 
-  /** Ingest lines scraped from the Twitch DOM. Returns how many were new. */
+  /** The current sequence number, for "what arrived after this" comparisons. */
+  get cursor(): number {
+    return this.seq;
+  }
+
+  get size(): number {
+    return this.messages.length;
+  }
+
+  /**
+   * A key that changes whenever anything the derived views read has changed:
+   * a line ingested, a claim made or released, the reaction event replaced.
+   * `seq` covers ingest and claims, `claims.length` covers release.
+   */
+  private shape(): string {
+    return `${this.seq}:${this.claims.length}:${this._decisiveVersion}:${this.event?.at ?? 0}`;
+  }
+
+  /**
+   * Derived room views are recomputed when the room changes, not on a clock.
+   *
+   * The scheduler asks for topics, saturation and state several times a
+   * second; recomputing a word histogram over the recent window every time,
+   * for a room that had no new line, is the cost this cache exists to remove.
+   * The time bucket bounds staleness for the parts that genuinely age (the
+   * recency windows) without making the cache useless.
+   */
+  private derived = new Map<string, { shape: string; bucket: number; value: unknown }>();
+
+  private memo<T>(key: string, now: number, bucketMs: number, compute: () => T): T {
+    const bucket = Math.floor(now / bucketMs);
+    const shape = this.shape();
+    const hit = this.derived.get(key);
+    if (hit && hit.shape === shape && hit.bucket === bucket) return hit.value as T;
+    const value = compute();
+    this.derived.set(key, { shape, bucket, value });
+    return value;
+  }
+
+  /** How many derived recomputations the cache avoided, for the panel. */
+  private derivedComputed = 0;
+  private derivedAsked = 0;
+
+  derivedCacheStats(): { asked: number; computed: number } {
+    return { asked: this.derivedAsked, computed: this.derivedComputed };
+  }
+
+  // --- ingest ---------------------------------------------------------------------
+
+  /** Ingest scraped lines. Returns how many were new. */
   ingest(rows: IngestRow[], ownLogins: Set<string>): number {
     return this.ingestDetailed(rows, ownLogins).length;
   }
@@ -376,112 +472,208 @@ export class Room {
     const now = Date.now();
     const added: RoomMessage[] = [];
     // The first read of a chat view brings in its whole scrollback at once.
-    // That is history, not a burst: it must not start a reaction, and it must
-    // not all be stamped "now" — thirty lines arriving at once would read as
-    // a chaotic room and a streamer who just spoke. Twitch exposes no
-    // timestamps, so the backlog is spread over the last couple of minutes,
-    // newest last; a guess, but a far smaller one than "all just now".
-    const backlog = this.messages.length === 0;
+    // That is history, not a burst: it must not start a reaction. When Twitch
+    // gave no timestamps the backlog is spread over the last couple of
+    // minutes rather than all stamped "now".
+    const initial = this.messages.length === 0;
     const total = rows.length;
     for (let index = 0; index < rows.length; index += 1) {
       const row = rows[index] as IngestRow;
       const author = row.author.trim();
       const text = row.text.trim();
       if (!author || !text) continue;
-      // Twitch exposes no message id, so identity is author+text. A genuine
-      // repeat of the same line by the same person collapses into one, which
-      // only ever under-counts.
-      const key = `${author} ${text}`;
-      if (this.seen.has(key)) continue;
+
+      const key = row.id ? `id:${row.id}` : `dom:${author} ${text}`;
+      if (this.seen.has(key)) {
+        if (row.deleted && row.id) this.markDeleted(row.id);
+        continue;
+      }
+      if (row.deleted) continue;
       this.seen.set(key, true);
       if (this.seen.size > SEEN_LIMIT) {
         const oldest = this.seen.keys().next().value;
         if (oldest !== undefined) this.seen.delete(oldest);
       }
 
-      const lower = author.toLowerCase();
+      const login = (row.login ?? "").trim().toLowerCase() || null;
+      const identityName = login ?? author.toLowerCase();
       // The badge is the stronger signal: a display name can differ in case or
       // characters from the channel login, and getting this wrong means the one
       // person in the room whose word is final reads as an ordinary viewer.
       const speaker: Speaker =
-        row.isBroadcaster === true || lower === this.broadcaster
+        row.isBroadcaster === true || identityName === this.broadcaster
           ? "streamer"
-          : ownLogins.has(lower)
+          : ownLogins.has(identityName)
             ? "us"
             : "viewer";
 
-      // Our own line coming back from the DOM carries the intent we recorded
-      // when we claimed it, so the intent history survives the round trip.
-      const claim = this.claimed.find((entry) => normalise(entry.text) === normalise(text));
-      if (claim) this.claimed = this.claimed.filter((entry) => entry !== claim);
+      const historical = row.isHistorical === true || (initial && row.identity !== "twitch");
+      const at =
+        typeof row.at === "number"
+          ? row.at
+          : historical && initial
+            ? now - BACKLOG_SPREAD_MS * (1 - (index + 1) / total)
+            : now;
 
-      const at = row.at ?? (backlog ? now - BACKLOG_SPREAD_MS * (1 - (index + 1) / total) : now);
       const message: RoomMessage = {
+        id: row.id ?? key,
+        identity: row.id ? "twitch" : "dom",
         author,
+        login,
+        userId: row.userId ?? null,
         text,
         at,
         speaker,
-        intent: claim?.intent,
-        slot: claim?.slot,
+        isHistorical: historical,
+        replyToId: row.replyToId ?? null,
         emotes: row.emotes && row.emotes.length > 0 ? row.emotes : undefined,
         seq: ++this.seq,
       };
+
+      if (speaker === "us") this.verifyOwnLine(message, now);
+
       this.messages.push(message);
+      this.byId.set(message.id, message);
       added.push(message);
       this._version += 1;
 
       if (row.emotes) this.observeEmotes(row.emotes, at);
       this.noteMentions(message);
 
-      if (speaker !== "us") {
+      if (speaker === "us") {
+        if (message.slot !== undefined) this.lastSpokeBySlot.set(message.slot, at);
+        this.lastSpokeByLogin.set(identityName, at);
+      } else {
         this.lastRealAt = at;
         if (speaker === "streamer") this.lastStreamerAt = at;
-        if (!backlog) {
+        if (!historical) {
           const salience = this.salienceOf(message);
           // Decisive means the moment changed: a loud line from anyone, or a
           // streamer line that denies or corrects something. An ordinary
           // streamer remark is informative, not decisive — StreamState
-          // separately bumps its grounding version when a line establishes
-          // a fact — so a reflex written three seconds ago is not thrown
-          // away because the streamer typed "ok".
+          // separately bumps its grounding version when a line establishes a
+          // fact — so a reflex written three seconds ago is not thrown away
+          // because the streamer typed "ok".
           if (salience >= 0.6 || (speaker === "streamer" && CORRECTION.test(text))) this._decisiveVersion += 1;
           this.maybeStartEvent(message, salience);
         }
       }
     }
-    if (this.messages.length > LIMIT) this.messages = this.messages.slice(-LIMIT);
-    // Claims that never showed up in chat still count as said for a while.
-    this.claimed = this.claimed.filter((entry) => now - entry.at < 60_000);
+    if (this.messages.length > LIMIT) {
+      const dropped = this.messages.splice(0, this.messages.length - LIMIT);
+      for (const line of dropped) this.byId.delete(line.id);
+    }
+    this.expireClaims(now);
     if (this.fingerprints.size > 400) this.fingerprints.clear();
     return added;
   }
+
+  private markDeleted(id: string): void {
+    const line = this.byId.get(id);
+    if (!line) return;
+    this.messages = this.messages.filter((m) => m !== line);
+    this.byId.delete(id);
+    this._version += 1;
+  }
+
+  messageById(id: string): RoomMessage | null {
+    return this.byId.get(id) ?? null;
+  }
+
+  // --- claims and send integrity ------------------------------------------------
 
   /**
    * Record a message we are about to post. Called synchronously the moment a
    * candidate is accepted, so a second persona cannot pass the same check
    * before the first has been written down.
    */
-  claim(text: string, intent: string, slot: number, author: string): void {
-    this.claimed.push({ author, text, at: Date.now(), speaker: "us", intent, slot, seq: ++this.seq });
-    if (this.event) {
-      // Our own reaction counts toward "has the room reacted enough".
-      this._version += 1;
-    }
+  claim(text: string, intent: string, slot: number, login: string, planId: string | null = null, anchorId: string | null = null): string {
+    const id = `c${++this.claimCounter}`;
+    this.claims.push({ id, login: login.toLowerCase(), slot, text, intent, planId, anchorId, at: Date.now(), seq: ++this.seq });
+    this.lastSpokeBySlot.set(slot, Date.now());
+    this.lastSpokeByLogin.set(login.toLowerCase(), Date.now());
+    if (this.event) this._version += 1;
+    return id;
   }
 
   /** Undo a claim whose send was rejected by Twitch. */
-  release(text: string): void {
-    const index = this.claimed.findIndex((entry) => entry.text === text);
-    if (index !== -1) this.claimed.splice(index, 1);
+  release(claimId: string): void {
+    this.claims = this.claims.filter((entry) => entry.id !== claimId);
+  }
+
+  pendingClaims(): Claim[] {
+    return [...this.claims];
+  }
+
+  /** Integrity events since the last drain, oldest first. */
+  drainIntegrityEvents(): IntegrityEvent[] {
+    const out = this.integrityQueue;
+    this.integrityQueue = [];
+    return out;
+  }
+
+  /**
+   * One of our logins produced a line. Match it against what that login was
+   * supposed to be sending, and say plainly when it does not match.
+   */
+  private verifyOwnLine(message: RoomMessage, now: number): void {
+    const login = message.login ?? message.author.toLowerCase();
+    const pending = this.claims.filter((c) => c.login === login);
+    const actual = normalise(message.text);
+    const exact = pending.find((c) => normalise(c.text) === actual);
+    if (exact) {
+      this.claims = this.claims.filter((c) => c !== exact);
+      message.intent = exact.intent;
+      message.slot = exact.slot;
+      message.planId = exact.planId ?? undefined;
+      message.anchorId = exact.anchorId ?? undefined;
+      message.integrity = "verified";
+      this.integrityQueue.push({
+        kind: "verified", login, slot: exact.slot, expected: exact.text, actual: message.text,
+        messageId: message.id, claimId: exact.id, claimAgeMs: now - exact.at, at: now,
+      });
+      return;
+    }
+    // While a claim for this login is pending, any other line from it is a
+    // mismatch: we sent X and the account produced Y. The glued-message
+    // signature (the claim's text inside a longer line) is the common case,
+    // but a line that shares nothing with the claim is no better. The oldest
+    // pending claim is the one that went out.
+    const glued = pending.find((c) => {
+      const wanted = normalise(c.text);
+      return wanted.length >= 2 && actual.includes(wanted) && actual !== wanted;
+    });
+    const mismatched = glued ?? pending[0] ?? null;
+    if (mismatched) {
+      this.claims = this.claims.filter((c) => c !== mismatched);
+      message.slot = mismatched.slot;
+      message.planId = mismatched.planId ?? undefined;
+      message.integrity = "mismatch";
+      this.integrityQueue.push({
+        kind: "mismatch", login, slot: mismatched.slot, expected: mismatched.text, actual: message.text,
+        messageId: message.id, claimId: mismatched.id, claimAgeMs: now - mismatched.at, at: now,
+      });
+      return;
+    }
+    message.integrity = "unclaimed";
+    this.integrityQueue.push({
+      kind: "unclaimed", login, slot: null, expected: pending[0]?.text ?? null, actual: message.text,
+      messageId: message.id, claimId: null, claimAgeMs: null, at: now,
+    });
+  }
+
+  private expireClaims(now: number): void {
+    this.claims = this.claims.filter((c) => now - c.at < CLAIM_TTL_MS);
   }
 
   private recent(withinMs = RECENT_MS): RoomMessage[] {
     const cutoff = Date.now() - withinMs;
-    return [...this.messages, ...this.claimed].filter((line) => line.at >= cutoff).sort((a, b) => a.seq - b.seq);
-  }
-
-  get size(): number {
-    return this.messages.length;
+    const claimed: RoomMessage[] = this.claims.map((c) => ({
+      id: `claim:${c.id}`, identity: "dom", author: c.login, login: c.login, userId: null, text: c.text,
+      at: c.at, speaker: "us", isHistorical: false, replyToId: null, intent: c.intent, slot: c.slot,
+      planId: c.planId ?? undefined, anchorId: c.anchorId ?? undefined, seq: c.seq,
+    }));
+    return [...this.messages, ...claimed].filter((line) => line.at >= cutoff).sort((a, b) => a.seq - b.seq);
   }
 
   // --- reaction phase ----------------------------------------------------------
@@ -497,61 +689,58 @@ export class Room {
     if (/\b(nah+|what|wtf|omg|no way|lets go+|let's go+|holy|oh my|bro+|nooo+|yooo+)\b/i.test(text)) score += 0.2;
     if (/\p{Extended_Pictographic}{2,}/u.test(text)) score += 0.15;
     if (message.speaker === "streamer") score += 0.25;
-    // Novelty: a line sharing almost nothing with the last few is new information.
     if (this.noveltyOf(text) > 0.7 && contentWords(text).length >= 2) score += 0.15;
     return Math.min(1, score);
   }
 
   /**
    * An event starts when several real people react within a few seconds, or
-   * when one line is salient enough by itself. Most lines are neither, and
-   * most chat stays ordinary, which is the point.
+   * when one line is salient enough by itself.
    */
   private maybeStartEvent(message: RoomMessage, salience: number): void {
     const now = message.at;
-    // The crowd is the viewers. The streamer's own line is the trigger, not
-    // part of the reaction to it.
     const burst = this.messages.filter(
       (line) => line.speaker === "viewer" && now - line.at <= 5_000 && line.seq > (this.event?.seqAt ?? 0),
     );
-    const distinct = new Set(burst.map((line) => line.author.toLowerCase())).size;
+    const distinct = new Set(burst.map((line) => (line.login ?? line.author).toLowerCase())).size;
     const baseline = this.messages.filter((line) => line.speaker === "viewer" && now - line.at <= 120_000).length / 120;
     const burstRate = burst.length / 5;
     const crowd = distinct >= 3 && burstRate >= Math.max(0.4, baseline * 3);
     if (!crowd && salience < 0.6) return;
     const strength = Math.min(1, Math.max(salience, crowd ? 0.5 + Math.min(0.5, distinct / 10) : 0));
-    // Inside an existing spike, a bigger trigger restarts it; otherwise it is
-    // part of the same reaction and must not extend it indefinitely.
     if (this.event && now - this.event.at < SPIKE_MS && strength <= this.event.salience) return;
-    this.event = { at: now, salience: strength, seqAt: message.seq, pileOnUsed: false };
-    // A reaction starting is decisive: a considered message written before it
-    // is a message about a moment that has just been replaced.
+    this.event = { at: now, id: message.id, salience: strength, seqAt: message.seq, pileOnUsed: false };
     if (crowd && message.speaker !== "streamer" && salience < 0.6) this._decisiveVersion += 1;
   }
 
   /** Lets StreamState mark an event from an out-of-band source (a transcript). */
   markEvent(salience: number, at = Date.now()): void {
     if (this.event && at - this.event.at < SPIKE_MS && salience <= this.event.salience) return;
-    this.event = { at, salience: Math.min(1, Math.max(0, salience)), seqAt: this.seq, pileOnUsed: false };
+    this.event = { at, id: null, salience: Math.min(1, Math.max(0, salience)), seqAt: this.seq, pileOnUsed: false };
     this._decisiveVersion += 1;
   }
 
   reaction(now = Date.now()): ReactionState {
     if (!this.event || now - this.event.at > DECAY_MS) {
-      return { phase: "idle", eventAt: null, salience: 0, reactions: 0, ourReactions: 0, pileOnUsed: false };
+      return { phase: "idle", eventAt: null, eventId: null, salience: 0, reactions: 0, ourReactions: 0, pileOnUsed: false };
     }
     const event = this.event;
     const age = now - event.at;
     const phase: Phase = age < SPIKE_MS ? "spike" : age < ELABORATION_MS ? "elaboration" : "decay";
-    const since = [...this.messages, ...this.claimed].filter((line) => line.seq > event.seqAt);
+    const since = this.recent().filter((line) => line.seq > event.seqAt);
     return {
       phase,
       eventAt: event.at,
+      eventId: event.id,
       salience: event.salience,
       reactions: since.length,
       ourReactions: since.filter((line) => line.speaker === "us").length,
       pileOnUsed: event.pileOnUsed,
     };
+  }
+
+  markPileOnUsed(): void {
+    if (this.event) this.event.pileOnUsed = true;
   }
 
   // --- emotes -------------------------------------------------------------------
@@ -575,7 +764,6 @@ export class Room {
     return [...this.emotes.values()].sort((a, b) => b.count - a.count);
   }
 
-  /** Seeds the cache from a previous session. Revalidated by being re-observed. */
   seedEmotes(entries: ObservedEmote[]): void {
     for (const entry of entries) {
       if (!this.emotes.has(entry.code)) this.emotes.set(entry.code, { ...entry });
@@ -588,7 +776,7 @@ export class Room {
     for (const match of message.text.matchAll(/(?:^|\s)@([A-Za-z0-9_]{3,25})/g)) {
       const to = (match[1] ?? "").toLowerCase();
       if (!to) continue;
-      this.mentions.push({ from: message.author.toLowerCase(), to, at: message.at });
+      this.mentions.push({ from: (message.login ?? message.author).toLowerCase(), to, at: message.at });
     }
     if (this.mentions.length > 60) this.mentions = this.mentions.slice(-60);
   }
@@ -605,10 +793,7 @@ export class Room {
     return null;
   }
 
-  /**
-   * Who our accounts have been addressing lately, so the next message does not
-   * make a fourth consecutive streamer-directed remark.
-   */
+  /** Who our accounts have been addressing lately. */
   recentTargets(limit = 6): ("streamer" | "viewer" | "room")[] {
     return this.recent()
       .filter((line) => line.speaker === "us" && line.intent)
@@ -626,14 +811,13 @@ export class Room {
   streamerAnswered(author: string): boolean {
     const target = author.toLowerCase();
     const lines = this.recent(2 * 60_000);
-    const index = lines.map((line) => line.author.toLowerCase()).lastIndexOf(target);
+    const index = lines.map((line) => (line.login ?? line.author).toLowerCase()).lastIndexOf(target);
     if (index === -1) return false;
     return lines.slice(index + 1).some((line) => line.speaker === "streamer");
   }
 
   // --- opportunity signals --------------------------------------------------------
 
-  /** Seconds since a real person last spoke, or null. */
   sinceRealMs(now = Date.now()): number | null {
     return this.lastRealAt === null ? null : now - this.lastRealAt;
   }
@@ -642,11 +826,7 @@ export class Room {
     return this.lastStreamerAt === null ? null : now - this.lastStreamerAt;
   }
 
-  /**
-   * How new the latest real line is relative to the ten before it: 1 shares
-   * nothing, 0 repeats them. Cheap word-set overlap; enough to tell a fresh
-   * subject from another "lol".
-   */
+  /** How new a line is relative to the ten before it: 1 shares nothing, 0 repeats them. */
   noveltyOf(text: string, window = 10): number {
     const prior = this.messages.slice(-window - 1, -1);
     const words = new Set(contentWords(text));
@@ -659,14 +839,25 @@ export class Room {
     return 1 - best;
   }
 
-  /** Real lines (not ours) that arrived after a given room version. */
+  /** Real lines (not ours) that arrived after a given sequence number. */
   realLinesSince(seq: number): RoomMessage[] {
     return this.messages.filter((line) => line.seq > seq && line.speaker !== "us");
   }
 
-  /** The current sequence number, for "what arrived after this" comparisons. */
-  get cursor(): number {
-    return this.seq;
+  /**
+   * Everything that arrived after `seq`, oldest first, capped. When more than
+   * `limit` arrived the oldest are dropped and the count reported, so a model
+   * that fell behind sees the newest lines and knows it skipped some.
+   */
+  eventsSince(seq: number, limit = 40): { lines: RoomMessage[]; omitted: number } {
+    const all = this.messages.filter((line) => line.seq > seq);
+    if (all.length <= limit) return { lines: all, omitted: 0 };
+    return { lines: all.slice(-limit), omitted: all.length - limit };
+  }
+
+  /** The most recent lines, for initialising a fresh model session. */
+  snapshotLines(limit = 14): RoomMessage[] {
+    return this.messages.slice(-limit);
   }
 
   /**
@@ -681,15 +872,7 @@ export class Room {
 
   // --- derived state ----------------------------------------------------------------
 
-  /**
-   * Distinct real people talking in chat inside the window.
-   *
-   * The streamer counts. They are a person typing in the room, and on a small
-   * channel they are often the main one — gating on viewers alone meant a
-   * channel where the broadcaster does the talking never reached the minimum
-   * and auto mode never posted. Only our own accounts are excluded, which is
-   * the whole point of the setting.
-   */
+  /** Distinct real people (the streamer counts) talking inside the window. */
   activeChatters(withinMs: number): number {
     return this.activeChatterNames(withinMs).length;
   }
@@ -698,7 +881,7 @@ export class Room {
     const seen = new Map<string, string>();
     for (const line of this.recent(withinMs)) {
       if (line.speaker === "us") continue;
-      seen.set(line.author.toLowerCase(), line.author);
+      seen.set((line.login ?? line.author).toLowerCase(), line.author);
     }
     return [...seen.values()];
   }
@@ -713,14 +896,12 @@ export class Room {
     return "chaotic";
   }
 
-  /**
-   * What the room is talking about, strongest first.
-   *
-   * Scored rather than merely counted: later messages weigh more, and the
-   * streamer weighs more than a viewer, because the streamer is what the room
-   * is reacting to.
-   */
+  /** What the room is talking about, strongest first. */
   topics(limit = 5): { term: string; count: number }[] {
+    return this.memo(`topics:${limit}`, Date.now(), 2_000, () => this.computeTopics(limit));
+  }
+
+  private computeTopics(limit: number): { term: string; count: number }[] {
     const recent = this.recent();
     const scores = new Map<string, number>();
     const counts = new Map<string, number>();
@@ -745,11 +926,12 @@ export class Room {
     return recent.filter((line) => line.speaker === "us").length / recent.length;
   }
 
-  /**
-   * How thoroughly the current topic has been worked over: distinct concepts
-   * already raised *by questions*, not raw message count.
-   */
+  /** How thoroughly the current topic has been worked over by questions. */
   saturation(): { topic: string | null; covered: string[]; questions: number; saturated: boolean } {
+    return this.memo("saturation", Date.now(), 1_000, () => this.computeSaturation());
+  }
+
+  private computeSaturation(): { topic: string | null; covered: string[]; questions: number; saturated: boolean } {
     const leading = this.topics(1)[0]?.term ?? null;
     const recent = this.recent(3 * 60 * 1000);
     const covered = new Set<string>();
@@ -760,12 +942,7 @@ export class Room {
       questions += 1;
       for (const concept of conceptsOf(line.text)) covered.add(concept);
     }
-    return {
-      topic: leading,
-      covered: [...covered],
-      questions,
-      saturated: covered.size >= 3 || questions >= 4,
-    };
+    return { topic: leading, covered: [...covered], questions, saturated: covered.size >= 3 || questions >= 4 };
   }
 
   /** Share of recent non-streamer messages that are questions. */
@@ -791,21 +968,23 @@ export class Room {
   }
 
   /** The newest line from someone who is not one of our accounts. */
-  latestRealLine(): { author: string; text: string; ageMs: number; streamer: boolean } | null {
+  latestRealLine(): (RoomMessage & { ageMs: number; streamer: boolean }) | null {
     for (let i = this.messages.length - 1; i >= 0; i -= 1) {
       const line = this.messages[i];
       if (!line || line.speaker === "us") continue;
-      return {
-        author: line.author,
-        text: line.text,
-        ageMs: Date.now() - line.at,
-        streamer: line.speaker === "streamer",
-      };
+      return { ...line, ageMs: Date.now() - line.at, streamer: line.speaker === "streamer" };
     }
     return null;
   }
 
-  /** Recent lines from real people only, newest last. */
+  /** Recent real lines with identity, newest last, inside a window. */
+  recentRealLines(limit = 8, withinMs = 90_000, now = Date.now()): RoomMessage[] {
+    return this.messages
+      .filter((line) => line.speaker !== "us" && now - line.at <= withinMs)
+      .slice(-limit);
+  }
+
+  /** Recent lines from real people only, as text, newest last. */
   realLines(limit = 6): string[] {
     return this.recent()
       .filter((line) => line.speaker !== "us")
@@ -813,12 +992,11 @@ export class Room {
       .map((line) => `${line.author}${line.speaker === "streamer" ? " [STREAMER]" : ""}: ${line.text}`);
   }
 
-  /** What the streamer themselves has said lately: the room's source of fact. */
-  streamerLines(limit = 4): string[] {
+  /** What the streamer themselves has said lately. */
+  streamerLines(limit = 4): RoomMessage[] {
     return this.recent()
       .filter((line) => line.speaker === "streamer")
-      .slice(-limit)
-      .map((line) => line.text);
+      .slice(-limit);
   }
 
   /** Intents our own accounts have used recently, newest last. */
@@ -829,35 +1007,54 @@ export class Room {
       .map((line) => line.intent as string);
   }
 
-  /** Our own recent messages, newest last. */
+  /** Our own recent messages (claimed or landed), newest last. */
   ourRecent(limit = 8): RoomMessage[] {
     return this.recent()
       .filter((line) => line.speaker === "us")
       .slice(-limit);
   }
 
-  lastSpokeAt(slot: number): number | null {
-    const mine = [...this.messages, ...this.claimed].filter((line) => line.slot === slot);
-    return mine.length > 0 ? (mine[mine.length - 1]?.at ?? null) : null;
+  /** Real-line ids our recent messages were anchored to. */
+  anchorsUsed(withinMs = 120_000, now = Date.now()): Set<string> {
+    const used = new Set<string>();
+    for (const line of this.recent(withinMs)) {
+      if (line.speaker === "us" && line.anchorId && now - line.at <= withinMs) used.add(line.anchorId);
+    }
+    return used;
   }
 
-  /**
-   * The most recent lines, verbatim, for the tail of the prompt. Our own lines
-   * are labelled, or a detail one account invented becomes something the next
-   * account reacts to as fact.
-   */
-  verbatim(limit = VERBATIM): string[] {
-    return this.recent()
-      .slice(-limit)
-      .map((line) => {
-        const tag =
-          line.speaker === "streamer"
-            ? " [STREAMER]"
-            : line.speaker === "us"
-              ? " [one of your accounts]"
-              : "";
-        return `${line.author}${tag}: ${line.text}`;
-      });
+  lastSpokeAt(slot: number): number | null {
+    return this.lastSpokeBySlot.get(slot) ?? null;
+  }
+
+  lastSpokeAtLogin(login: string): number | null {
+    return this.lastSpokeByLogin.get(login.toLowerCase()) ?? null;
+  }
+
+  /** The compact state the planner and the prompt both read. */
+  state(now = Date.now()): RoomState {
+    this.derivedAsked += 1;
+    return this.memo("state", now, 1_000, () => {
+      this.derivedComputed += 1;
+      return this.computeState(now);
+    });
+  }
+
+  private computeState(now: number): RoomState {
+    const reaction = this.reaction(now);
+    const saturation = this.saturation();
+    return {
+      energy: this.energy(),
+      phase: reaction.phase,
+      salience: reaction.salience,
+      activeChatters: this.activeChatters(5 * 60_000),
+      ourShare: this.ourShare(),
+      topics: this.topics(4).map((t) => t.term),
+      openQuestions: this.openQuestions(),
+      coveredConcepts: saturation.covered,
+      saturated: saturation.saturated,
+      questionRatio: this.questionRatio(),
+    };
   }
 
   private fingerprintOf(text: string): Float32Array | null {
@@ -870,14 +1067,8 @@ export class Room {
 
   /**
    * Duplicate detection, cheapest first, against **the whole room** rather
-   * than only our own messages. A real viewer asking something has to
-   * suppress our near-identical version of it just as much as one of our own
-   * accounts would.
-   *
-   * `options.pileOn` allows one exact echo of a *real viewer's* short token
-   * during a spike or elaboration, once per event, and marks it as used. That
-   * is what convergence looks like: one account joins the pile, the rest do
-   * something else.
+   * than only our own messages. `options.pileOn` allows one exact echo of a
+   * real viewer's short token during a spike or elaboration, once per event.
    */
   isDuplicate(candidate: string, intent: string, options: { pileOn?: boolean } = {}): DuplicateVerdict {
     const recent = this.recent(2 * 60 * 1000);
@@ -909,8 +1100,6 @@ export class Room {
 
       // A. Exact, once stretching and punctuation are stripped.
       if (otherNormal === normal) {
-        // Convergence: echoing a real viewer's reflex once, during a spike,
-        // is what a crowd does. Echoing our own side is what a script does.
         if (pileOnOpen && line.speaker === "viewer") {
           const ours = recent.some((l) => l.speaker === "us" && normalise(l.text) === normal);
           if (!ours) {
@@ -919,10 +1108,9 @@ export class Room {
           }
         }
         // A one- or two-word reaction is said many times a minute by many
-        // people in any real room ("lol" is the commonest exact message in
-        // the corpus). Matching a real viewer's "lol" from ninety seconds
-        // ago is not a repeat; our own side saying it twice in a minute, or
-        // anyone saying it in the last few seconds, is.
+        // people in any real room. Matching a real viewer's "lol" from ninety
+        // seconds ago is not a repeat; our own side saying it twice in a
+        // minute, or anyone saying it in the last few seconds, is.
         if (candidateShort) {
           const age = now - line.at;
           const oursRecently = line.speaker === "us" && age < 90_000;
@@ -947,8 +1135,7 @@ export class Room {
         if (contentScore >= 0.5) note("semantic", contentScore, line.text);
       }
 
-      // C'. Paraphrase: local fingerprint similarity, longer messages and
-      //     questions only. Never applied to reflexes.
+      // C'. Paraphrase: local fingerprint similarity, longer messages and questions only.
       if (candidateFp && (otherContent.size >= 3 || (isQuestion(line.text) && otherContent.size >= 2))) {
         const otherFp = this.fingerprintOf(line.text);
         if (otherFp) {
@@ -957,87 +1144,21 @@ export class Room {
         }
       }
 
-      // D. Conversational: adds no new angle, because someone just covered it.
-      //    Only applies between questions — two people reacting to the same
-      //    moment is what a crowd *is*, and must not be suppressed.
+      // D. Conversational: two questions about the same concept.
       if (candidateIsQuestion && isQuestion(line.text)) {
         const shared = conceptsOf(line.text);
         const overlap = jaccard(candidateConcepts, shared);
-        if (overlap >= 0.5 && candidateConcepts.size > 0) {
-          note("conversational", overlap, line.text);
-        }
+        if (overlap >= 0.5 && candidateConcepts.size > 0) note("conversational", overlap, line.text);
       }
     }
 
-    // The behaviour class, against what our accounts have just done. Only the
-    // classes where repetition actually grates: asking, requesting and
-    // changing the subject are turns in a conversation, and doing one twice in
-    // a row is noticeable. Reacting twice is a crowd.
+    // The behaviour class, against what our accounts have just done.
     if (SATURATING_INTENTS.has(intent)) {
       const used = this.recentIntents(6);
-      if (used.includes(intent)) {
-        note("conversational", 0.9, `an account already did "${intent}"`);
-      }
+      if (used.includes(intent)) note("conversational", 0.9, `an account already did "${intent}"`);
     }
 
     if (!worst.duplicate && worst.pileOn && this.event) this.event.pileOnUsed = true;
     return worst;
-  }
-
-  /**
-   * The compact structured state sent to the model in place of raw history.
-   * Everything here is derived, so it costs nothing to produce and it stays a
-   * fixed small size no matter how long the stream runs.
-   */
-  digest(): string {
-    const lines: string[] = [];
-    const saturation = this.saturation();
-    const reaction = this.reaction();
-
-    lines.push(`chat energy: ${this.energy()}${reaction.phase !== "idle" ? `; reaction phase: ${reaction.phase}` : ""}`);
-
-    const real = this.realLines();
-    if (real.length > 0) {
-      lines.push("what real people in chat just said — this is what you are in the room with:");
-      for (const line of real) lines.push(`  - ${line}`);
-    } else {
-      lines.push("no real viewer has said anything recently; the room is your accounts only.");
-    }
-
-    const streamer = this.streamerLines();
-    if (streamer.length > 0) {
-      lines.push("what the streamer has typed recently (the room's source of fact):");
-      for (const line of streamer) lines.push(`  - ${line}`);
-    }
-
-    const topics = this.topics(4);
-    if (topics.length > 0) {
-      lines.push("current topics: " + topics.map((topic) => topic.term).join(", "));
-    }
-
-    if (saturation.covered.length > 0) {
-      lines.push("ground already covered by questions: " + saturation.covered.join(", "));
-    }
-    if (saturation.saturated) {
-      lines.push("this topic is saturated — another factual question about it adds nothing.");
-    }
-
-    const open = this.openQuestions();
-    if (open.length > 0) {
-      lines.push("questions already asked and not yet answered — do not re-ask these:");
-      for (const question of open) lines.push(`  - ${question}`);
-    }
-
-    const intents = this.recentIntents(6);
-    if (intents.length > 0) {
-      lines.push("what accounts on your side have already done: " + intents.join(", "));
-    }
-
-    const ratio = this.questionRatio();
-    if (ratio > 0.4) {
-      lines.push(`${Math.round(ratio * 100)}% of recent messages are questions; the room is already asking plenty.`);
-    }
-
-    return lines.join("\n");
   }
 }
