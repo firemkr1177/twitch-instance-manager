@@ -468,6 +468,45 @@ export interface RealisedStatus {
   quality: string[];
 }
 
+/**
+ * One Auto Mode message that actually reached Twitch.
+ *
+ * Recorded when the send lands and rewritten once the room reads our own line
+ * back, so `text` is what Twitch published rather than what the model wrote.
+ * A line that came back different from the claim is a send-integrity failure
+ * and is dropped from the history entirely: this list only ever holds sends
+ * that succeeded.
+ */
+export interface AutoModeMessage {
+  /** The room claim the send was made under. Stable across verification. */
+  id: string;
+  /** When the message landed, epoch ms. */
+  at: number;
+  slot: number;
+  login: string;
+  /** The verified text once the room echoed it back; the sent text until then. */
+  text: string;
+  /** True once our own line came back from Twitch matching the claim. */
+  verified: boolean;
+}
+
+/**
+ * The Auto Mode session's own send log, for the history panel.
+ *
+ * Kept out of `BotStatus` on purpose: the status object is pushed several
+ * times a second, and this list is only worth sending when it changes.
+ */
+export interface AutoModeHistory {
+  /** Bumped on every auto mode start. The panel resets when it changes. */
+  sessionId: number;
+  /** When this auto mode session started, epoch ms; 0 before the first start. */
+  startedAt: number;
+  /** Oldest first. */
+  messages: AutoModeMessage[];
+  /** Sends dropped off the front once the window filled. */
+  trimmed: number;
+}
+
 /** What auto mode is doing, and why it is not posting when it is not. */
 export interface BotStatus {
   running: boolean;

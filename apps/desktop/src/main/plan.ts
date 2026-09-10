@@ -302,6 +302,26 @@ function classOf(words: number): LengthClass {
   return "long";
 }
 
+/**
+ * How much of the profile's measured emoji rate to actually aim for.
+ *
+ * The reference corpora disagree about it: 12.3% of messages carry an emoji
+ * pooled, 4.1% in the kaicenat sample measured the same way. Aiming at the top
+ * of that range put one on roughly every eighth message, which reads as
+ * decoration in a fast room rather than as the occasional laugh key it is.
+ * Aiming near the bottom is defensible against both measurements.
+ */
+const EMOJI_DAMPING = 0.45;
+
+/**
+ * The emoji named to the model, in frequency order.
+ *
+ * Bot.ts strips anything outside its own allowlist afterwards; naming them here
+ * means the model spends its attempt on one of the keys people actually press
+ * instead of having a stripped glyph removed from an otherwise good line.
+ */
+const EMOJI_KEYS = "\u{1F602} \u{1F923} \u{1F62D}";
+
 const FRESHNESS_OF: Record<Act, Freshness> = {
   reflex: "moment",
   echo: "moment",
@@ -641,7 +661,7 @@ function stylePlan(
   }
 
   // --- emoji ----------------------------------------------------------------------------------------
-  let emojiP = profile.metrics.emoji / 100;
+  let emojiP = (profile.metrics.emoji / 100) * EMOJI_DAMPING;
   emojiP *= 0.4 + emoteUsage * 1.2;
   if (phase === "spike" || phase === "elaboration") emojiP *= 1.4;
   if (act === "question" || act === "plain") emojiP *= 0.3;
@@ -785,8 +805,11 @@ export function planLine(plan: MessagePlan): string {
     else if (plan.casing === "mixed") style.push("caps with a slipped shift key");
     if (plan.stretch) style.push("one stretched vowel ok");
     style.push(plan.punctuation === "none" ? "no punctuation" : "punctuation only if it means something");
-    if (plan.emoji === "cluster") style.push("a small cluster of one emoji ok");
-    else if (plan.emoji === "optional") style.push("one trailing emoji ok");
+    // Named, not described. Left to itself the model picks a glyph that fits
+    // the mood, which is how an angry-devil face ends up on a message a real
+    // chatter would have answered with a laugh key or nothing.
+    if (plan.emoji === "cluster") style.push(`a small cluster of one emoji ok (${EMOJI_KEYS})`);
+    else if (plan.emoji === "optional") style.push(`one trailing emoji ok (${EMOJI_KEYS}), or none`);
     else style.push("no emoji");
     if (plan.act !== "question") style.push("not a question");
   }

@@ -300,6 +300,24 @@ interface AppState {
   };
 }
 
+/** Mirrors AutoModeMessage in shared/types.ts. */
+interface AutoModeMessage {
+  id: string;
+  at: number;
+  slot: number;
+  login: string;
+  text: string;
+  verified: boolean;
+}
+
+/** Mirrors AutoModeHistory in shared/types.ts. */
+interface AutoModeHistory {
+  sessionId: number;
+  startedAt: number;
+  messages: AutoModeMessage[];
+  trimmed: number;
+}
+
 interface BridgeTestResult {
   ok: boolean;
   text: string | null;
@@ -352,7 +370,9 @@ interface Api {
   refreshBridgeMetrics(): Promise<BridgeMetrics | null>;
   testBridge(): Promise<BridgeTestResult | null>;
   resetBridgeUsage(): Promise<void>;
+  getAutoModeHistory(): Promise<AutoModeHistory>;
   onState(handler: (state: AppState) => void): void;
+  onAutoModeHistory(handler: (history: AutoModeHistory) => void): void;
 }
 
 const api = (window as unknown as { electronApi: Api }).electronApi;
@@ -450,6 +470,13 @@ const roomRefreshHelp = document.getElementById("room-refresh-help") as HTMLPara
 const botRoom = document.getElementById("bot-room") as HTMLParagraphElement;
 const botSend = document.getElementById("bot-send") as HTMLParagraphElement;
 const botGeneration = document.getElementById("bot-generation") as HTMLParagraphElement;
+
+const autoHistory = document.getElementById("auto-history") as HTMLElement;
+const autoHistoryList = document.getElementById("auto-history-list") as HTMLDivElement;
+const autoHistoryEmpty = document.getElementById("auto-history-empty") as HTMLParagraphElement;
+const autoHistoryCount = document.getElementById("auto-history-count") as HTMLSpanElement;
+const autoHistoryJump = document.getElementById("auto-history-jump") as HTMLButtonElement;
+const autoHistoryUsage = document.getElementById("auto-history-usage") as HTMLDivElement;
 
 /** Shown in place of the live status while a Test result is still relevant. */
 let bridgeTestNote: string | null = null;
@@ -587,6 +614,7 @@ function render(state: AppState): void {
   
   renderClaude(state.claude);
   renderBot(state.bot);
+  renderHistoryUsage(state);
   renderProvider(state);
   renderActive(state);
   renderChips(state);
@@ -1169,6 +1197,186 @@ async function refreshChatterCount(): Promise<void> {
       : "Right now: " + count + who + " \u2014 holding.";
 }
 
+// --- Auto Mode history -----------------------------------------------------
+
+/**
+ * The rows currently on screen, keyed by the send's claim id.
+ *
+ * The list is only ever appended to at the tail, trimmed at the head, or has
+ * an entry removed when a send turned out to be an integrity failure — so
+ * reconciling by key keeps the DOM in chronological order without rebuilding
+ * a few hundred nodes every time a message lands.
+ */
+const autoHistoryRows = new Map<
+  string,
+  { row: HTMLDivElement; text: HTMLDivElement; entry: AutoModeMessage }
+>();
+/** The session the rows on screen belong to; -1 before the first render. */
+let autoHistorySession = -1;
+/** How close to the bottom still counts as "following the newest message". */
+const HISTORY_PIN_SLACK_PX = 28;
+
+function historyPinnedToBottom(): boolean {
+  const distance =
+    autoHistoryList.scrollHeight - autoHistoryList.scrollTop - autoHistoryList.clientHeight;
+  return distance <= HISTORY_PIN_SLACK_PX;
+}
+
+function scrollHistoryToNewest(): void {
+  autoHistoryList.scrollTop = autoHistoryList.scrollHeight;
+  autoHistoryJump.classList.add("hidden");
+}
+
+/** hh:mm:ss, matching what a Twitch timestamp reads like. */
+function clockTime(at: number): string {
+  const d = new Date(at);
+  const pad = (n: number): string => (n < 10 ? "0" + n : String(n));
+  return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+
+/** Same login, same colour, for the life of the session. */
+function loginColourClass(login: string): string {
+  let hash = 0;
+  for (let i = 0; i < login.length; i += 1) hash = (hash * 31 + login.charCodeAt(i)) >>> 0;
+  return "u" + (hash % 8);
+}
+
+function buildHistoryRow(entry: AutoModeMessage): {
+  row: HTMLDivElement;
+  text: HTMLDivElement;
+  entry: AutoModeMessage;
+} {
+  const row = document.createElement("div");
+  row.className = "auto-history-entry";
+
+  const meta = document.createElement("div");
+  meta.className = "auto-history-meta";
+
+  const time = document.createElement("span");
+  time.className = "auto-history-time";
+  time.textContent = "[" + clockTime(entry.at) + "]";
+
+  const who = document.createElement("span");
+  who.className = "auto-history-user " + loginColourClass(entry.login);
+  who.textContent = entry.login;
+
+  const slot = document.createElement("span");
+  slot.className = "auto-history-slot";
+  slot.textContent = "#" + entry.slot;
+
+  meta.appendChild(time);
+  meta.appendChild(who);
+  meta.appendChild(slot);
+
+  const text = document.createElement("div");
+  text.className = "auto-history-text";
+  text.textContent = entry.text;
+
+  row.appendChild(meta);
+  row.appendChild(text);
+  return { row, text, entry };
+}
+
+/**
+ * Only messages our accounts actually landed, oldest first.
+ *
+ * Everything here comes from the send history the bot keeps: real viewers and
+ * the streamer never enter it, and neither do candidates that were dropped,
+ * invalidated, blocked or never sent. The scroll position is left alone unless
+ * it was already at the bottom, so reading back through the session is not
+ * interrupted by the next message arriving.
+ */
+function renderAutoHistory(history: AutoModeHistory): void {
+  if (history.sessionId !== autoHistorySession) {
+    autoHistorySession = history.sessionId;
+    for (const record of autoHistoryRows.values()) record.row.remove();
+    autoHistoryRows.clear();
+  }
+
+  const pinned = historyPinnedToBottom();
+  const seen = new Set<string>();
+
+  for (const entry of history.messages) {
+    seen.add(entry.id);
+    const existing = autoHistoryRows.get(entry.id);
+    if (existing) {
+      // The verified rendering can replace the candidate text in place.
+      if (existing.entry.text !== entry.text) existing.text.textContent = entry.text;
+      existing.row.classList.toggle("pending", !entry.verified);
+      existing.entry = entry;
+      continue;
+    }
+    const record = buildHistoryRow(entry);
+    record.row.classList.toggle("pending", !entry.verified);
+    autoHistoryList.appendChild(record.row);
+    autoHistoryRows.set(entry.id, record);
+  }
+
+  // Trimmed off the front, or removed as an integrity failure.
+  for (const [id, record] of autoHistoryRows) {
+    if (seen.has(id)) continue;
+    record.row.remove();
+    autoHistoryRows.delete(id);
+  }
+
+  const total = history.messages.length + history.trimmed;
+  autoHistoryCount.textContent =
+    total === 0
+      ? "0 sent"
+      : total + " sent" + (history.trimmed > 0 ? " · showing last " + history.messages.length : "");
+  autoHistoryEmpty.classList.toggle("hidden", history.messages.length > 0);
+
+  if (pinned) scrollHistoryToNewest();
+  else autoHistoryJump.classList.toggle("hidden", history.messages.length === 0);
+}
+
+/** 12_400 -> "12.4k". Whole thousands stay readable at a glance. */
+function compactCount(value: number): string {
+  if (value < 1000) return String(value);
+  if (value < 1_000_000) return (value / 1000).toFixed(value < 10_000 ? 1 : 0) + "k";
+  return (value / 1_000_000).toFixed(1) + "M";
+}
+
+/**
+ * What the session has cost, beside what it produced.
+ *
+ * Read off the same generation totals the diagnostics use, so the number here
+ * and the number in the Posting panel can never disagree. Cost is Anthropic's
+ * own per-token pricing applied to the reported usage — exact when the provider
+ * reported token counts, an estimate from message length when it did not.
+ */
+function renderHistoryUsage(state: AppState): void {
+  const generation = state.bot.generation;
+  const model =
+    state.provider.kind === "bridge"
+      ? state.provider.bridge.model || "local bridge"
+      : "Claude (direct)";
+  if (!generation || generation.calls === 0) {
+    autoHistoryUsage.textContent = state.bot.running
+      ? `${model} · no model calls yet`
+      : `${model} · Auto Mode is off`;
+    return;
+  }
+  const t = generation.tokens;
+  const total = t.input + t.cacheWrite + t.cacheRead + t.output;
+  const cost =
+    t.costUsd === null ? "cost unknown" : (t.exact ? "$" : "~$") + t.costUsd.toFixed(2);
+  autoHistoryUsage.textContent =
+    `${model} · ${compactCount(total)} tokens · ${cost}` +
+    ` · ${generation.calls} call${generation.calls === 1 ? "" : "s"}`;
+}
+
+autoHistoryList.addEventListener("scroll", () => {
+  autoHistoryJump.classList.toggle(
+    "hidden",
+    historyPinnedToBottom() || autoHistoryRows.size === 0,
+  );
+});
+
+autoHistoryJump.addEventListener("click", scrollHistoryToNewest);
+
+api.onAutoModeHistory(renderAutoHistory);
+
 // --- Settings --------------------------------------------------------------
 
 function showSettings(): void {
@@ -1222,6 +1430,15 @@ function openAutoSettings(): void {
   cadenceSelect.value = current?.cadenceMode ?? "adaptive";
   renderCadenceHelp();
   void api.setOverlay(true);
+  // The history sits beside the panel, so it opens and closes with it. The
+  // list itself belongs to the auto mode session and is not rebuilt here.
+  autoHistory.classList.remove("hidden");
+  void api.getAutoModeHistory().then((history) => {
+    renderAutoHistory(history);
+    // A hidden panel has no scroll position worth keeping, so it opens on the
+    // newest message however long auto mode has been running unwatched.
+    scrollHistoryToNewest();
+  });
   void refreshChatterCount();
   // Re-verify on open, so a session that expired since startup shows as such.
   void api.verifyClaude();
@@ -1232,6 +1449,7 @@ function openAutoSettings(): void {
 
 function closeAutoSettings(): void {
   autoModeSettingsPopover.classList.add("hidden");
+  autoHistory.classList.add("hidden");
   if (chatterPoll !== null) {
     window.clearInterval(chatterPoll);
     chatterPoll = null;

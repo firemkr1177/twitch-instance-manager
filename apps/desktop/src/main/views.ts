@@ -178,6 +178,8 @@ export function chatBounds({ width, height }: Bounds): Rectangle {
 export class ViewManager {
   private readonly chats = new Map<number, WebContentsView>();
   private stream: WebContentsView | null = null;
+  /** The session the stream player is loaded in, so a change can rebuild it. */
+  private streamPartitionInUse: string | null = null;
   private attached: number | null = null;
   /** When each slot last showed a working composer, so a dead view is spotted. */
   private readonly composerSeenAt = new Map<number, number>();
@@ -203,13 +205,35 @@ export class ViewManager {
     });
   }
 
-  ensureStream(channel: string): WebContentsView {
-    if (this.stream) return this.stream;
+  /** Which session the stream player is currently loaded in. */
+  streamPartition(): string | null {
+    return this.streamPartitionInUse;
+  }
+
+  /**
+   * The stream player, loaded in the session given.
+   *
+   * The player enforces Twitch's mature-content gate against whatever session
+   * it is loaded in, and a fresh anonymous partition is never signed in — so
+   * the preview sat on "You must log in or create an account to continue"
+   * while every account beside it was signed in. Loading it in a signed-in
+   * slot's partition is what one Twitch login in two tabs already is.
+   */
+  ensureStream(channel: string, partition: string = VIEWER_PARTITION): WebContentsView {
+    if (this.stream && this.streamPartitionInUse === partition) return this.stream;
+    // A partition cannot be changed after construction, so a different session
+    // means a new view.
+    if (this.stream) {
+      this.window.contentView.removeChildView(this.stream);
+      this.stream.webContents.close();
+      this.stream = null;
+    }
 
     const view = new WebContentsView({
-      webPreferences: { session: configure(session.fromPartition(VIEWER_PARTITION)) },
+      webPreferences: { session: configure(session.fromPartition(partition)) },
     });
     this.stream = view;
+    this.streamPartitionInUse = partition;
     this.bindKeys(view);
     this.window.contentView.addChildView(view);
     view.setBounds(streamBounds(this.window.getContentBounds()));

@@ -231,6 +231,19 @@ const row = (over) => ({ identity: "twitch", id: over.id, at: over.at ?? Date.no
     check("no (nothing) path exists: declines are zero", (s.totals.invalidatedBy.declined ?? 0) === 0);
     check("post-gate drops stay low", s.postGateDropRate !== null && s.postGateDropRate < 0.15, `${s.postGateDropRate}`);
     check("integrity errors zero with a faithful composer", s.integrity === 0);
+    const history = run.bot.getHistory();
+    const landed = run.bot.metricsTotals().sent;
+    check("the send history holds every landed message", history.messages.length + history.trimmed === landed, `${history.messages.length + history.trimmed} vs ${landed}`);
+    check("the send history is chronological", history.messages.every((m, i) => i === 0 || m.at >= history.messages[i - 1].at));
+    check("history text is what Twitch echoed back", history.messages.filter((m) => m.verified).length >= history.messages.length - 3, `${history.messages.filter((m) => m.verified).length} of ${history.messages.length}`);
+    check("history holds only our own logins", history.messages.every((m) => logins.includes(m.login)));
+    // The fake model reaches for an out-of-distribution glyph a third of the
+    // time it is offered an emoji at all; none of them may reach chat.
+    const glyphs = history.messages.flatMap((m) => m.text.match(/\p{Extended_Pictographic}/gu) ?? []);
+    const allowed = new Set(["\u{1F602}", "\u{1F923}", "\u{1F62D}", "\u{1F60D}", "\u{1F639}", "\u{1F601}", "\u{1F970}", "\u2764", "\u{1F5A4}", "\u{1F497}"]);
+    check("no out-of-distribution emoji reaches chat", glyphs.every((g) => allowed.has(g)), glyphs.filter((g) => !allowed.has(g)).join(""));
+    const withEmoji = history.messages.filter((m) => /\p{Extended_Pictographic}/u.test(m.text)).length;
+    check("emoji stay occasional, not decoration", withEmoji / history.messages.length < 0.12, `${(100 * withEmoji / history.messages.length).toFixed(1)}%`);
   }
 
   scenario("H. Integrity errors are caught when the composer glues");
@@ -245,6 +258,11 @@ const row = (over) => ({ identity: "twitch", id: over.id, at: over.at ?? Date.no
     const glued = views.sends.filter((x) => x.glued).length;
     check("every glued post is flagged as an integrity error", glued > 0 && s.integrity === glued, `${s.integrity} of ${glued}`);
     check("glued posts are not counted as verified sends", run.bot.metricsTotals().sent === views.sends.filter((x) => x.ok).length);
+    const history = run.bot.getHistory();
+    const faithful = new Set(views.sends.filter((x) => x.ok && !x.glued).map((x) => x.text));
+    check("no glued line survives in the send history", history.messages.every((m) => !/^hey wh/.test(m.text)));
+    check("the send history holds only faithful sends", history.messages.every((m) => faithful.has(m.text)));
+    check("the send history never outruns the faithful sends", history.messages.length + history.trimmed <= faithful.size + 2, `${history.messages.length + history.trimmed} vs ${faithful.size}`);
   }
 
   scenario("I. Adaptive cadence stays quiet in a dead room");

@@ -241,6 +241,29 @@
       <div id="chips" class="chips"></div>
     </section>
 
+    <!-- Auto Mode history --------------------------------------------------
+         Sits between the Auto Mode settings panel and the real Twitch chat,
+         and shows only what our own accounts actually posted. Part of the
+         chrome, so it appears when the settings panel raises the chrome above
+         the stream view and never covers the chat rail. -->
+    <aside id="auto-history" class="auto-history hidden">
+      <div class="auto-history-head">
+        <div class="auto-history-title">
+          <span class="label">Auto Mode History</span>
+          <span id="auto-history-count" class="auto-history-count">0 sent</span>
+        </div>
+        <div id="auto-history-usage" class="auto-history-usage">Auto Mode is off</div>
+      </div>
+      <div id="auto-history-list" class="auto-history-list" tabindex="0">
+        <p id="auto-history-empty" class="auto-history-empty">
+          Nothing sent yet this session.
+        </p>
+      </div>
+      <button id="auto-history-jump" class="auto-history-jump hidden" type="button">
+        Jump to newest ↓
+      </button>
+    </aside>
+
     <!-- Settings ---------------------------------------------------------- -->
     <div id="settings" class="overlay hidden">
       <div class="dialog">

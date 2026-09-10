@@ -16,6 +16,7 @@ const { pathToFileURL } = require("node:url");
 const { join } = require("node:path");
 
 const { ViewManager } = require("../dist/main/views.js");
+const { VIEWER_PARTITION, partitionFor } = require("../dist/shared/types.js");
 
 const FIXTURE = pathToFileURL(join(__dirname, "fixtures", "fake-chat.html")).href;
 
@@ -311,6 +312,30 @@ async function run() {
     check("inside the wait budget", took < 12000, `${took}ms`);
     check("with a reason that names the box", /chat box|signed out/i.test(result.reason || ""), result.reason);
     views.remove(16);
+  }
+
+  console.log("\nG. The stream player follows a signed-in session");
+  {
+    // The player applies Twitch's mature-content gate to its own session. A
+    // fresh anonymous partition is never signed in, which is what put "You
+    // must log in or create an account to continue" over the preview.
+    const anonymous = views.ensureStream("firemkr");
+    check("an unqualified call still uses the viewer partition", views.streamPartition() === VIEWER_PARTITION, String(views.streamPartition()));
+
+    const account = partitionFor(3);
+    const signedIn = views.ensureStream("firemkr", account);
+    check("a signed-in slot's partition is adopted", views.streamPartition() === account, String(views.streamPartition()));
+    check("and the view is rebuilt, because a partition is fixed at construction", signedIn !== anonymous);
+    // close() is graceful: destruction lands a tick or two later, and the
+    // getter stops returning a webContents once it has.
+    const gone = (view) => !view.webContents || view.webContents.isDestroyed();
+    for (let i = 0; i < 20 && !gone(anonymous); i += 1) await delay(50);
+    check("the old player is closed rather than left running", gone(anonymous));
+
+    const again = views.ensureStream("firemkr", account);
+    check("the same partition reuses the view rather than reloading the player", again === signedIn);
+    views.layout();
+    check("layout still places the rebuilt player", views.streamPartition() === account);
   }
 
   console.log(`\n${passed} passed, ${failed} failed.\n`);

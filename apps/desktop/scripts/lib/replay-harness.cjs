@@ -192,7 +192,9 @@ function styled(text, line, random) {
   if (/ALL CAPS/.test(line)) out = out.toUpperCase();
   else if (/lowercase/.test(line)) out = out.toLowerCase();
   if (/one stretched vowel ok/.test(line) && random() < 0.6) out = out.replace(/([aeiou])(?=[^aeiou]*$)/i, (v) => v + v + v);
-  if (/one trailing emoji ok/.test(line) && random() < 0.7) out += " 😭";
+  // A model that reaches past the keys it was given is exactly what the local
+  // allowlist exists to catch, so this one does it a third of the time.
+  if (/one trailing emoji ok/.test(line) && random() < 0.7) out += random() < 0.33 ? " 👿" : " 😭";
   if (/cluster of one emoji/.test(line)) out += " 😂😂😂";
   if (/only the emote (\S+)/.test(line)) out = RegExp.$1;
   return out;

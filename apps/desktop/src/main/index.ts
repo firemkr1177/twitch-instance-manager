@@ -23,9 +23,11 @@ import {
   EMPTY_BRIDGE_METRICS,
   LAYOUT,
   MAX_SLOTS,
+  VIEWER_PARTITION,
   partitionFor,
   type AccountSlot,
   type AppState,
+  type AutoModeHistory,
   type BotStatus,
   type BridgeLaunchMode,
   type BridgeStatus,
@@ -52,6 +54,28 @@ let bridgeProvider: BridgeProvider | null = null;
 let providerManager: ProviderManager | null = null;
 let bridgePoll: NodeJS.Timeout | null = null;
 let selectedSlot: number | null = null;
+/** True while a dialog has the chrome raised above the native views. */
+let overlayOpen = false;
+
+/**
+ * The chrome view is added before the stream and chat views, so those render on
+ * top of it. That is fine for the header and switcher, which sit in strips
+ * nothing covers — but a centred dialog would be hidden behind the stream.
+ * Raising the chrome is what puts a dialog in front of them.
+ */
+function raiseChrome(open: boolean): void {
+  if (!window || !chrome) return;
+  overlayOpen = open;
+  window.contentView.removeChildView(chrome);
+  // Re-adding appends on top; index 0 puts it back underneath.
+  if (open) {
+    window.contentView.addChildView(chrome);
+    chrome.webContents.focus();
+  } else {
+    window.contentView.addChildView(chrome, 0);
+    views?.focusSelected();
+  }
+}
 
 async function loginNameFor(slot: number): Promise<string | null> {
   // Twitch sets a plain `login` cookie alongside its auth cookie. Reading it
@@ -157,6 +181,19 @@ async function buildState(): Promise<AppState> {
   // this is the one place the logins are already resolved.
   botManager?.setAccounts(accounts);
 
+  // The player applies Twitch's mature-content gate to its own session, so it
+  // is loaded in a signed-in slot's partition. An anonymous one shows the
+  // "you must log in" wall on any channel marked mature, which is most of them.
+  const host = accounts.find((account) => account.configured && account.signedIn);
+  const wanted = host ? partitionFor(host.slot) : VIEWER_PARTITION;
+  if (views && views.streamPartition() !== wanted) {
+    views.ensureStream(store.channel, wanted);
+    views.layout();
+    // A rebuilt player is added on top of every other view, an open dialog
+    // included, so the stacking has to be restored.
+    if (overlayOpen) raiseChrome(true);
+  }
+
   return {
     channel: store.channel,
     selectedSlot,
@@ -182,6 +219,25 @@ async function buildState(): Promise<AppState> {
 async function pushState(): Promise<void> {
   const state = await buildState();
   chrome?.webContents.send("state:changed", state);
+}
+
+/** Before auto mode has ever run there is no session and nothing in it. */
+function emptyAutoModeHistory(): AutoModeHistory {
+  return { sessionId: 0, startedAt: 0, messages: [], trimmed: 0 };
+}
+
+/**
+ * The send history rides its own channel rather than `AppState`.
+ *
+ * The state snapshot is pushed several times a second by the auto mode loops;
+ * a few hundred history entries inside it would be re-serialised every time
+ * for a list that only changes when a message lands or is verified.
+ */
+function pushAutoModeHistory(): void {
+  chrome?.webContents.send(
+    "automode:history",
+    botManager?.getHistory() ?? emptyAutoModeHistory(),
+  );
 }
 
 function selectSlot(slot: number): void {
@@ -290,7 +346,13 @@ function createWindow(): void {
   // The bot depends on `generateComment` and `isRateLimited` only, so the
   // provider manager substitutes for the direct client without the chatter
   // pipeline knowing there is more than one backend.
-  botManager = new BotManager(views, store, providerManager, () => void pushState());
+  botManager = new BotManager(
+    views,
+    store,
+    providerManager,
+    () => void pushState(),
+    () => pushAutoModeHistory(),
+  );
 
   // Bring the bridge up on launch only when it is the selected provider.
   if (store.claudeProvider === "bridge" && store.bridgeAutoStart) {
@@ -335,7 +397,8 @@ function createWindow(): void {
   layout();
   window.on("resize", layout);
 
-  views.ensureStream(store.channel);
+  // The stream view is created by the first buildState, which is the first
+  // point at which it is known which slots are signed in.
   for (const slot of store.slots) views.ensureChat(slot, store.channel);
   const first = store.slots[0];
   if (first !== undefined) selectSlot(first);
@@ -650,24 +713,10 @@ ipcMain.handle("bridge:resetusage", async () => {
 /** Live count of distinct non-bot chatters, for the auto mode settings panel. */
 ipcMain.handle("chat:activechatters", () => botManager?.activeChatters() ?? 0);
 
-/**
- * The chrome view is added before the stream and chat views, so those render
- * on top of it. That is fine for the header and switcher, which sit in strips
- * nothing covers — but a centred dialog would be hidden behind the stream.
- * Raise the chrome above the native views while an overlay is open.
- */
-ipcMain.handle("overlay:set", (_event, open: boolean) => {
-  if (!window || !chrome) return;
-  window.contentView.removeChildView(chrome);
-  // Re-adding appends on top; index 0 puts it back underneath.
-  if (open) {
-    window.contentView.addChildView(chrome);
-    chrome.webContents.focus();
-  } else {
-    window.contentView.addChildView(chrome, 0);
-    views?.focusSelected();
-  }
-});
+ipcMain.handle("overlay:set", (_event, open: boolean) => raiseChrome(open));
+
+/** The Auto Mode history panel's initial fill; updates arrive on the push channel. */
+ipcMain.handle("automode:history", () => botManager?.getHistory() ?? emptyAutoModeHistory());
 
 ipcMain.handle("layout:get", () => LAYOUT);
 ipcMain.handle("limits:get", () => ({ maxSlots: MAX_SLOTS }));

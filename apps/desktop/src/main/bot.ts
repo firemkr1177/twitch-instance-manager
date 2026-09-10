@@ -35,6 +35,8 @@ import { Metrics, percentile, styleOf } from "./metrics";
 import { SessionRecorder } from "./recorder";
 import type { BatchRequest, BatchResult } from "./providers/manager";
 import type {
+  AutoModeHistory,
+  AutoModeMessage,
   BotDecision,
   BotStatus,
   CadenceMode,
@@ -191,10 +193,33 @@ export const EPOCH_POLICY = {
 };
 
 const DECISION_LOG_LIMIT = 20;
+/**
+ * How many landed messages the session history keeps.
+ *
+ * At the fastest cadence the operator can set this is roughly twenty minutes
+ * of chat, which is what the panel is for; the oldest fall off rather than
+ * letting a long session grow without bound.
+ */
+const SEND_HISTORY_LIMIT = 500;
 const DEBUG = process.env.CHATTER_DEBUG === "1";
 
 /** Matches emoji so their use can be controlled locally. */
 const EMOJI = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2190}-\u{21FF}]/gu;
+/** One emoji together with the variation selector that often follows it. */
+const EMOJI_SEQUENCE = /\p{Extended_Pictographic}\uFE0F?/gu;
+
+/**
+ * The emoji this room actually types.
+ *
+ * Measured over the reference corpus the same way the profiles are: the three
+ * laugh keys are 72% of every emoji glyph, and one more takes it to 89%. The
+ * rest of the tail is one-offs that belong to individual people. Anything
+ * outside this set is a model picking a picture to match a mood rather than a
+ * person reaching for the key they always reach for, which is what "strangers
+ * really did him dirty" with an angry-devil glyph was: a real chatter would
+ * have typed the crying-laugh one, or nothing at all.
+ */
+const CHAT_EMOJI = new Set(["\u{1F602}", "\u{1F923}", "\u{1F62D}", "\u{1F60D}", "\u{1F639}", "\u{1F601}", "\u{1F970}", "\u2764", "\u{1F5A4}", "\u{1F497}"]);
 /** Looks like a channel emote code: lowercase prefix then a capital. */
 const EMOTE_SHAPE = /^[a-z0-9]{2,}[A-Z][A-Za-z0-9]*$/;
 
@@ -279,7 +304,19 @@ export class BotManager {
   private lastBlockReason: string | null = null;
   private decisions: BotDecision[] = [];
   private allDecisions: BotDecision[] = [];
-  private recentPosts: { slot: number; text: string }[] = [];
+  /**
+   * Every message this auto mode session actually landed, oldest first.
+   *
+   * The one record of a successful send: the dispatcher appends when Twitch
+   * takes the message, and the room's integrity pass rewrites the text with
+   * what came back or removes the entry when what came back was not ours. The
+   * status panel's recent-message strip reads from here too, so there is no
+   * second list to disagree with it.
+   */
+  private history: AutoModeMessage[] = [];
+  /** Bumped on every start, so the panel knows a new session began. */
+  private historySessionId = 0;
+  private historyTrimmed = 0;
   private lastMetaAt = 0;
   private metaInFlight = false;
   /** When auto mode started, for the per-minute rates. */
@@ -298,6 +335,12 @@ export class BotManager {
     private store: Store,
     private provider: BatchSource,
     private readonly onChange: () => void,
+    /**
+     * Told when the send history changed. Separate from `onChange` because the
+     * history is pushed on its own channel rather than inside every status
+     * snapshot. Optional: the replay and bench harnesses have no window.
+     */
+    private readonly onHistoryChange: () => void = () => {},
   ) {
     const channel = store.channel.trim().toLowerCase();
     this.room = new Room(channel);
@@ -325,6 +368,12 @@ export class BotManager {
     if (this.isRunning) return;
     this.isRunning = true;
     this.startedAt = Date.now();
+    // A new auto mode session, so a new history. Nothing else clears it: the
+    // panel must survive switching accounts, opening settings and reloading a
+    // chat view.
+    this.history = [];
+    this.historyTrimmed = 0;
+    this.historySessionId += 1;
     const channel = this.store.channel.trim().toLowerCase();
     this.room = new Room(channel);
     this.stream = new StreamState(channel);
@@ -360,6 +409,7 @@ export class BotManager {
       this.scheduleGenerationLoop();
       this.scheduleSendLoop();
     }
+    this.onHistoryChange();
   }
 
   public stop(): void {
@@ -646,7 +696,7 @@ export class BotManager {
       knowledge: this.knowledgeSummary(),
       lastSentAt: this.lastSentAt,
       lastMessage: this.lastMessage,
-      recentMessages: this.recentPosts.slice(-5),
+      recentMessages: this.history.slice(-5).map((entry) => ({ slot: entry.slot, text: entry.text })),
       decisions: this.decisions.slice(-6),
       lastError: this.lastError,
       holdReason: this.holdReason(),
@@ -910,7 +960,12 @@ export class BotManager {
    * composer reset, and the line is never counted as a success.
    */
   private handleIntegrity(event: IntegrityEvent): void {
-    if (event.kind === "verified") return;
+    if (event.kind === "verified") {
+      // What Twitch published, not what the model wrote: the history shows the
+      // line as it rendered in chat.
+      this.confirmHistory(event.claimId, event.actual);
+      return;
+    }
     if (event.kind === "unclaimed") {
       this.recorder.write({ kind: "integrity", t: event.at, outcome: "unclaimed", login: event.login, expected: null, actual: event.actual, messageId: event.messageId });
       return;
@@ -922,6 +977,9 @@ export class BotManager {
       this.availability.set(slot, { ready: false, reason: "composer reset after a send-integrity error", checkedAt: Date.now(), cooldownUntil: Date.now() + INTEGRITY_QUARANTINE_MS });
       this.views.resetComposer?.(slot);
     }
+    // Never counted as a success, so it leaves the history as well as the
+    // counters.
+    this.dropHistory(event.claimId);
     this.lastError = `send integrity: ${event.login} posted "${event.actual.slice(0, 60)}" instead of "${(event.expected ?? "").slice(0, 60)}"`;
     this.recorder.write({ kind: "integrity", t: event.at, outcome: "mismatch", login: event.login, expected: event.expected, actual: event.actual, messageId: event.messageId });
     this.note("integrity", this.lastError, slot, event.actual);
@@ -1010,6 +1068,49 @@ export class BotManager {
     const log = (this.slotSendLog.get(slot) ?? []).filter((t) => at - t < SEND_WINDOW_MS);
     log.push(at);
     this.slotSendLog.set(slot, log);
+  }
+
+  // --- session send history -----------------------------------------------------------------
+
+  /**
+   * A message Twitch took. Keyed by the room claim, so the integrity pass can
+   * find it again when our own line comes back.
+   */
+  private recordHistory(claimId: string, at: number, slot: number, login: string, text: string): void {
+    this.history.push({ id: claimId, at, slot, login: login.toLowerCase(), text, verified: false });
+    if (this.history.length > SEND_HISTORY_LIMIT) {
+      this.historyTrimmed += this.history.length - SEND_HISTORY_LIMIT;
+      this.history = this.history.slice(-SEND_HISTORY_LIMIT);
+    }
+    this.onHistoryChange();
+  }
+
+  /** Our own line came back matching the claim: keep Twitch's rendering of it. */
+  private confirmHistory(claimId: string | null, actual: string): void {
+    if (claimId === null) return;
+    const entry = this.history.find((row) => row.id === claimId);
+    if (!entry) return;
+    entry.text = actual;
+    entry.verified = true;
+    this.onHistoryChange();
+  }
+
+  /** The line that came back was not the one claimed: it was never a success. */
+  private dropHistory(claimId: string | null): void {
+    if (claimId === null) return;
+    const before = this.history.length;
+    this.history = this.history.filter((row) => row.id !== claimId);
+    if (this.history.length !== before) this.onHistoryChange();
+  }
+
+  /** The current session's landed messages, oldest first. */
+  public getHistory(): AutoModeHistory {
+    return {
+      sessionId: this.historySessionId,
+      startedAt: this.startedAt,
+      messages: this.history.map((entry) => ({ ...entry })),
+      trimmed: this.historyTrimmed,
+    };
   }
 
   /** The floor between one account's own messages. Independent of the room clock. */
@@ -1573,8 +1674,7 @@ export class BotManager {
     this.lastSentAt = now;
     this.lastMessage = message;
     this.lastError = null;
-    this.recentPosts.push({ slot: plan.slot, text: message });
-    if (this.recentPosts.length > 20) this.recentPosts = this.recentPosts.slice(-20);
+    this.recordHistory(claimId, now, plan.slot, plan.login, message);
     this.availability.set(plan.slot, { ready: true, reason: null, checkedAt: now, cooldownUntil: 0 });
 
     // The room clock, anchored on the message that just landed.
@@ -1641,20 +1741,29 @@ export class BotManager {
   // --- helpers ----------------------------------------------------------------------------------------------
 
   /**
-   * Distribution-aware emoji control: the same visual reaction on this
-   * persona's consecutive messages is stripped, and emoji against a no-emoji
-   * plan are stripped while our realised rate runs above the reference.
+   * Distribution-aware emoji control.
+   *
+   * Three passes, hardest first. A glyph this room does not type goes whatever
+   * the plan said; then the same visual reaction on this persona's consecutive
+   * messages; then emoji against a no-emoji plan, while our realised rate runs
+   * above the reference.
    */
   private controlEmoji(message: string, plan: MessagePlan, memory: PersonaMemory): string {
-    const used = message.match(EMOJI);
-    if (!used) return message;
+    // Unconditional: no plan and no budget makes an out-of-distribution glyph
+    // something a person types here.
+    const text = message
+      .replace(EMOJI_SEQUENCE, (glyph) => (CHAT_EMOJI.has(glyph.replace(/\uFE0F/gu, "")) ? glyph : ""))
+      .replace(/\s+/g, " ")
+      .trim();
+    const used = text.match(EMOJI);
+    if (!used) return text;
     const lastTwo = memory.lastMessages.slice(-2).map((m) => m.text).join(" ");
     const repeated = new Set(used.filter((glyph) => lastTwo.includes(glyph)));
     const rate = this.metrics.recentEmojiRate();
     const reference = this.activeProfile().metrics.emoji / 100;
     const overBudget = plan.emoji === "none" && rate !== null && rate > reference * 1.5;
-    if (repeated.size === 0 && !overBudget) return message;
-    return message
+    if (repeated.size === 0 && !overBudget) return text;
+    return text
       .replace(EMOJI, (glyph) => (overBudget || repeated.has(glyph) ? "" : glyph))
       .replace(/\s+/g, " ")
       .trim();

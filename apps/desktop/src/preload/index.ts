@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
   AppState,
+  AutoModeHistory,
   BridgeLaunchMode,
   BridgeMetrics,
   BridgeStatus,
@@ -66,8 +67,12 @@ const api = {
     latencyMs: number;
   } | null> => ipcRenderer.invoke("bridge:test"),
   resetBridgeUsage: () => ipcRenderer.invoke("bridge:resetusage"),
+  getAutoModeHistory: (): Promise<AutoModeHistory> => ipcRenderer.invoke("automode:history"),
   onState: (handler: (state: AppState) => void) => {
     ipcRenderer.on("state:changed", (_event, state: AppState) => handler(state));
+  },
+  onAutoModeHistory: (handler: (history: AutoModeHistory) => void) => {
+    ipcRenderer.on("automode:history", (_event, history: AutoModeHistory) => handler(history));
   },
 };
 

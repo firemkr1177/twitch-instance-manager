@@ -713,3 +713,180 @@ button.secondary:hover {
 .claude-state.warn {
   color: #e4b656;
 }
+
+/* --- Auto Mode history ----------------------------------------------------
+   Anchored to the left edge of the Twitch chat rail, so the row reads
+   [ Auto Mode Settings ] [ Auto Mode History ] [ Full Twitch Chat ]. It lives
+   in the chrome, which the settings panel raises above the stream view; the
+   chat rail's native view stays on top of the chrome, so this must stop short
+   of it rather than overlap. */
+
+.auto-history {
+  position: fixed;
+  top: calc(var(--header-height) + 10px);
+  right: calc(var(--rail-width) + 10px);
+  bottom: 10px;
+  width: 340px;
+  display: flex;
+  flex-direction: column;
+  background: var(--ink-900);
+  border: 1px solid var(--ink-700);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  /* Under the settings popover: on a narrow window the two can meet, and the
+     panel being read and typed into is the one that must win. */
+  z-index: 150;
+}
+
+.auto-history.hidden {
+  display: none !important;
+}
+
+.auto-history-head {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ink-800);
+}
+
+.auto-history-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* What this session has cost so far, next to what it produced. */
+.auto-history-usage {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ink-500);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auto-history-count {
+  font-size: 11px;
+  color: var(--ink-500);
+}
+
+/* The scroll container. Independent of the Twitch chat next to it, which is a
+   separate native view with its own scrollback. */
+.auto-history-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px 12px 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-700) transparent;
+}
+
+.auto-history-list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.auto-history-list::-webkit-scrollbar-thumb {
+  background: var(--ink-700);
+  border-radius: 4px;
+}
+
+.auto-history-empty.hidden {
+  display: none !important;
+}
+
+.auto-history-empty {
+  color: var(--ink-500);
+  font-size: 11px;
+  padding: 4px 0;
+}
+
+.auto-history-entry {
+  padding: 5px 0;
+  border-top: 1px solid rgba(42, 42, 56, 0.5);
+}
+
+.auto-history-entry:first-child {
+  border-top: none;
+}
+
+.auto-history-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.auto-history-time {
+  color: var(--ink-500);
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.auto-history-user {
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auto-history-slot {
+  color: var(--ink-500);
+  font-size: 10px;
+}
+
+.auto-history-text {
+  margin-top: 1px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: #efeff1;
+  overflow-wrap: anywhere;
+}
+
+/* Landed, but our own line has not come back from Twitch yet, so the text is
+   still the candidate rather than the published rendering. */
+.auto-history-entry.pending .auto-history-text {
+  color: #c8c8d4;
+}
+
+.auto-history-entry.pending .auto-history-time::after {
+  content: "·";
+  margin-left: 4px;
+  color: var(--ink-500);
+}
+
+.auto-history-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  background: var(--grape-600);
+  color: #fff;
+  border: none;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+
+.auto-history-jump:hover {
+  background: var(--grape-500);
+}
+
+.auto-history-jump.hidden {
+  display: none !important;
+}
+
+/* Eight fixed colours, picked by a hash of the login, so each account keeps
+   the same one for the whole session and two accounts side by side are easy to
+   tell apart. Classes rather than inline styles: the renderer's CSP allows no
+   inline styling at all. */
+.u0 { color: #ff7a85; }
+.u1 { color: #ffb86b; }
+.u2 { color: #ffe066; }
+.u3 { color: #7ee081; }
+.u4 { color: #5ad1d1; }
+.u5 { color: #6ea8ff; }
+.u6 { color: #c58cff; }
+.u7 { color: #ff8ad4; }
