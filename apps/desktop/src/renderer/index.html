@@ -4,20 +4,47 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'self'; script-src 'self';"
+      content="default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self';"
     />
+    <meta name="color-scheme" content="dark" />
     <title>Twitch Instance Manager</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <header id="header">
-      <span class="brand">Instance Manager</span>
+    <!-- Icon sprite. Glyphs are Phosphor Icons (regular weight, MIT), copied
+         in as symbols so the renderer stays dependency-free and CSP-clean. -->
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-grid" viewBox="0 0 256 256"><path d="M104,40H56A16,16,0,0,0,40,56v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V56A16,16,0,0,0,104,40Zm0,64H56V56h48v48Zm96-64H152a16,16,0,0,0-16,16v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V56A16,16,0,0,0,200,40Zm0,64H152V56h48v48Zm-96,32H56a16,16,0,0,0-16,16v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V152A16,16,0,0,0,104,136Zm0,64H56V152h48v48Zm96-64H152a16,16,0,0,0-16,16v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V152A16,16,0,0,0,200,136Zm0,64H152V152h48v48Z"/></symbol>
+      <symbol id="i-monitor" viewBox="0 0 256 256"><path d="M208,40H48A24,24,0,0,0,24,64V176a24,24,0,0,0,24,24H208a24,24,0,0,0,24-24V64A24,24,0,0,0,208,40Zm8,136a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V64a8,8,0,0,1,8-8H208a8,8,0,0,1,8,8Zm-48,48a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,224Zm-3.56-110.66-48-32A8,8,0,0,0,104,88v64a8,8,0,0,0,12.44,6.66l48-32a8,8,0,0,0,0-13.32ZM120,137.05V103l25.58,17Z"/></symbol>
+      <symbol id="i-pencil" viewBox="0 0 256 256"><path d="M227.31,73.37,182.63,28.68a16,16,0,0,0-22.63,0L36.69,152A15.86,15.86,0,0,0,32,163.31V208a16,16,0,0,0,16,16H92.69A15.86,15.86,0,0,0,104,219.31L227.31,96a16,16,0,0,0,0-22.63ZM92.69,208H48V163.31l88-88L180.69,120ZM192,108.68,147.31,64l24-24L216,84.68Z"/></symbol>
+      <symbol id="i-caret-left" viewBox="0 0 256 256"><path d="M165.66,202.34a8,8,0,0,1-11.32,11.32l-80-80a8,8,0,0,1,0-11.32l80-80a8,8,0,0,1,11.32,11.32L91.31,128Z"/></symbol>
+      <symbol id="i-caret-right" viewBox="0 0 256 256"><path d="M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 256 256"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 256 256"><path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z"/></symbol>
+      <symbol id="i-sign-in" viewBox="0 0 256 256"><path d="M141.66,133.66l-40,40a8,8,0,0,1-11.32-11.32L116.69,136H24a8,8,0,0,1,0-16h92.69L90.34,93.66a8,8,0,0,1,11.32-11.32l40,40A8,8,0,0,1,141.66,133.66ZM200,32H136a8,8,0,0,0,0,16h56V208H136a8,8,0,0,0,0,16h64a8,8,0,0,0,8-8V40A8,8,0,0,0,200,32Z"/></symbol>
+      <symbol id="i-sign-out" viewBox="0 0 256 256"><path d="M120,216a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V40a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H56V208h56A8,8,0,0,1,120,216Zm109.66-93.66-40-40a8,8,0,0,0-11.32,11.32L204.69,120H112a8,8,0,0,0,0,16h92.69l-26.35,26.34a8,8,0,0,0,11.32,11.32l40-40A8,8,0,0,0,229.66,122.34Z"/></symbol>
+      <symbol id="i-warn" viewBox="0 0 256 256"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-80V80a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,172Z"/></symbol>
+      <symbol id="i-x" viewBox="0 0 256 256"><path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"/></symbol>
+      <symbol id="i-caret-down" viewBox="0 0 256 256"><path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></symbol>
+      <symbol id="i-user-plus" viewBox="0 0 256 256"><path d="M256,136a8,8,0,0,1-8,8H232v16a8,8,0,0,1-16,0V144H200a8,8,0,0,1,0-16h16V112a8,8,0,0,1,16,0v16h16A8,8,0,0,1,256,136Zm-57.87,58.85a8,8,0,0,1-12.26,10.3C165.75,181.19,138.09,168,108,168s-57.75,13.19-77.87,37.15a8,8,0,0,1-12.25-10.3c14.94-17.78,33.52-30.41,54.17-37.17a68,68,0,1,1,71.9,0C164.6,164.44,183.18,177.07,198.13,194.85ZM108,152a52,52,0,1,0-52-52A52.06,52.06,0,0,0,108,152Z"/></symbol>
+    </svg>
 
-      <button id="open-settings" class="channel-pill" title="Settings">
-        <span class="dot"></span>
-        <span class="prefix">twitch.tv/</span>
-        <span id="channel-name">—</span>
-        <span class="gear">Settings</span>
+    <header id="header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg class="icon"><use href="#i-grid" /></svg>
+        </span>
+        <span class="brand-name">Instance Manager</span>
+      </div>
+
+      <span class="header-divider" aria-hidden="true"></span>
+
+      <button id="open-settings" class="channel-pill" type="button" title="Change channel">
+        <svg class="icon" aria-hidden="true"><use href="#i-monitor" /></svg>
+        <span class="channel-text">
+          <span class="prefix">twitch.tv/</span><span id="channel-name" translate="no">Choose a channel</span>
+        </span>
+        <svg class="icon edit" aria-hidden="true"><use href="#i-pencil" /></svg>
       </button>
 
       <div class="auto-mode-group">
@@ -29,216 +56,265 @@
                only way to find out is to open the settings panel. -->
           <span id="auto-warn" class="auto-warn hidden" title="">!</span>
         </div>
-        <div id="auto-mode-settings-popover" class="popover hidden">
-          <h3>Auto Mode Settings</h3>
-          <p class="popover-help">These apply when Auto Mode is turned on.</p>
-
-          <label class="field popover-field">
-            <span class="label">Cadence mode</span>
-            <select id="cadence-mode">
-              <option value="adaptive">Adaptive — the room may pause the clock</option>
-              <option value="strict">Strict — the interval is a send target</option>
-            </select>
-          </label>
-
-          <div class="input-row">
-            <label class="field">
-              <span class="label">Message cadence — min (s)</span>
-              <input type="number" id="min-interval" min="1" step="1" />
-            </label>
-            <label class="field" style="margin-left: 10px;">
-              <span class="label">Max (s)</span>
-              <input type="number" id="max-interval" min="1" step="1" />
-            </label>
-          </div>
-          <p class="help" id="cadence-help"></p>
-
-          <label class="field popover-field">
-            <span class="label">People in chat required</span>
-            <input type="number" id="min-chatters" min="0" max="20" step="1" />
-            <span class="help">
-              Accounts stay quiet until at least this many different people
-              (not counting your own accounts) have talked in the last five
-              minutes. 0 never waits — use it when the streamer talks out loud
-              and nobody types. <span id="chatter-live"></span>
-            </span>
-          </label>
-
-          <details class="popover-field">
-            <summary class="label">Advanced</summary>
-            <p class="help" id="room-refresh-help">Room refresh: Auto</p>
-          </details>
-
-          <div class="bot-panel">
-            <div class="claude-head">
-              <span class="label">Posting</span>
-              <span id="bot-state" class="claude-state">Idle</span>
-            </div>
-            <p id="bot-hold" class="bot-hold hidden"></p>
-            <p id="bot-room" class="bot-hold hidden"></p>
-            <p id="bot-send" class="bot-hold hidden"></p>
-            <p id="bot-generation" class="bot-hold hidden"></p>
-            <p id="bot-last" class="bot-last hidden"></p>
-            <div id="bot-feed" class="bot-feed hidden"></div>
-            <p id="bot-error" class="error hidden"></p>
+        <div id="auto-mode-settings-popover" class="popover hidden" role="dialog" aria-labelledby="auto-settings-title">
+          <div class="panel-head">
+            <h3 id="auto-settings-title">Auto Mode</h3>
+            <button id="auto-settings-close" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close Auto Mode settings">
+              <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
+            </button>
           </div>
 
-          <div class="claude-panel">
-            <div class="claude-head">
-              <span class="label">Claude provider</span>
-            </div>
-            <div class="provider-toggle">
-              <button id="provider-direct" type="button" class="secondary">Direct account</button>
-              <button id="provider-bridge" type="button" class="secondary">Local bridge</button>
-            </div>
-            <p class="help" id="provider-help">
-              Direct signs this app into Claude. Local Bridge uses the Claude Code CLI
-              already signed in on this computer.
-            </p>
-          </div>
-
-          <div class="claude-panel hidden" id="bridge-panel">
-            <div class="claude-head">
-              <span class="label">Local bridge</span>
-              <span id="bridge-state" class="claude-state">Disconnected</span>
-            </div>
-            <p id="bridge-detail" class="bot-hold"></p>
-
-            <!-- Four things worth knowing at a glance. Everything else is
-                 diagnostics and lives behind the details toggle. -->
-            <dl class="usage">
-              <div><dt>Claude</dt><dd id="bridge-claude-state">—</dd></div>
-              <div><dt>Bridge</dt><dd id="bridge-conn">—</dd></div>
-              <div><dt>Reply time</dt><dd id="bridge-p50">—</dd></div>
-              <div><dt>Waiting to retry</dt><dd id="bridge-backoff">—</dd></div>
-            </dl>
-            <dl class="usage">
-              <div><dt>Messages made</dt><dd id="bridge-requests">0</dd></div>
-              <div><dt>Failed</dt><dd id="bridge-failures">0</dd></div>
-              <div><dt>Tokens used</dt><dd id="bridge-tokens">0</dd></div>
-              <div><dt>Cost so far</dt><dd id="bridge-cost">—</dd></div>
-            </dl>
-            <p id="bridge-error" class="error hidden"></p>
-
-            <div class="claude-buttons">
-              <button id="bridge-authenticate" type="button" class="secondary">Authenticate Claude</button>
-              <button id="bridge-test" type="button" class="secondary">Test connection</button>
-              <button id="bridge-details-toggle" type="button" class="secondary">Show details</button>
-            </div>
-
-            <div id="bridge-details" class="hidden">
-              <dl class="usage">
-                <div><dt>Worker</dt><dd id="bridge-worker">—</dd></div>
-                <div><dt>Queue</dt><dd id="bridge-queue">—</dd></div>
-                <div><dt>Slowest 5%</dt><dd id="bridge-p95">—</dd></div>
-                <div><dt>Startup</dt><dd id="bridge-startup">—</dd></div>
-                <div><dt>Restarts</dt><dd id="bridge-restarts">—</dd></div>
-                <div><dt>Rate limits hit</dt><dd id="bridge-ratelimits">—</dd></div>
-                <div><dt>Tokens in / out</dt><dd id="bridge-inout">—</dd></div>
-                <div><dt>Avg tokens in</dt><dd id="bridge-avg-in">—</dd></div>
-                <div><dt>Endpoint</dt><dd id="bridge-endpoint">—</dd></div>
-                <div><dt>Secret</dt><dd id="bridge-token-storage">—</dd></div>
-                <div><dt>CLI</dt><dd id="bridge-cli">—</dd></div>
-                <div><dt>Account</dt><dd id="bridge-auth">—</dd></div>
+          <div class="panel-body">
+            <!-- What it is doing right now. First, because it is the reason the
+                 panel gets opened: the two or three lines that say whether the
+                 chatter is working, and if not, what is in the way. -->
+            <section class="panel-section" aria-labelledby="posting-title">
+              <div class="section-head">
+                <h4 id="posting-title">Posting</h4>
+                <span id="bot-state" class="pill" aria-live="polite">Idle</span>
+              </div>
+              <p id="bot-hold" class="status-hold hidden"></p>
+              <dl id="bot-loops" class="kv hidden">
+                <div class="kv-row"><dt>Room</dt><dd id="bot-room"></dd></div>
+                <div class="kv-row"><dt>Send</dt><dd id="bot-send"></dd></div>
+                <div class="kv-row"><dt>Candidates</dt><dd id="bot-generation"></dd></div>
               </dl>
-              <p class="help" id="bridge-usage-note">Token counts are reported by Claude Code.</p>
+              <p id="bot-last" class="status-summary hidden"></p>
+              <div id="bot-feed" class="bot-feed hidden"></div>
+              <p id="bot-error" class="error hidden"></p>
+            </section>
 
-              <div class="provider-toggle">
-                <button id="bridge-mode-managed" type="button" class="secondary">App-managed</button>
-                <button id="bridge-mode-manual" type="button" class="secondary">I run it myself</button>
+            <section class="panel-section" aria-labelledby="cadence-title">
+              <div class="section-head">
+                <h4 id="cadence-title">Cadence</h4>
               </div>
-              <p class="help" id="bridge-mode-help"></p>
+              <div class="seg" role="group" aria-label="Cadence mode">
+                <button id="cadence-adaptive" type="button" aria-pressed="false">Adaptive</button>
+                <button id="cadence-strict" type="button" aria-pressed="false">Strict</button>
+              </div>
+              <p id="cadence-help" class="help"></p>
 
-              <div class="row" id="bridge-manual-row">
-                <label class="field">
-                  <span>Port</span>
-                  <input id="bridge-port" type="number" min="1024" max="65535" step="1" />
-                </label>
-                <label class="field">
-                  <span>Bridge token</span>
-                  <input id="bridge-token" type="password" spellcheck="false"
-                         placeholder="paste the token the bridge printed" />
-                </label>
+              <div class="field">
+                <span class="label" id="gap-label">Gap between messages</span>
+                <div class="range-pair">
+                  <input id="min-interval" name="min-interval" type="number" inputmode="numeric" min="1" step="1"
+                         autocomplete="off" aria-label="Shortest gap between messages, in seconds" />
+                  <span class="range-to">to</span>
+                  <input id="max-interval" name="max-interval" type="number" inputmode="numeric" min="1" step="1"
+                         autocomplete="off" aria-label="Longest gap between messages, in seconds" />
+                  <span class="range-unit">seconds</span>
+                </div>
               </div>
 
-              <div class="row">
-                <label class="field">
-                  <span>Model</span>
-                  <input id="bridge-model" type="text" spellcheck="false" />
-                </label>
-                <label class="field">
-                  <span>Idle recycle (min)</span>
-                  <input id="bridge-idle" type="number" min="0" max="1440" step="1" />
-                </label>
+              <div class="field">
+                <label class="label" for="min-chatters">People in chat required</label>
+                <div class="field-inline">
+                  <input id="min-chatters" name="min-chatters" type="number" inputmode="numeric" min="0" max="20" step="1"
+                         autocomplete="off" />
+                  <span id="chatter-live" class="live" aria-live="polite"></span>
+                </div>
+                <p class="help">
+                  Different people who typed in the last five minutes, not counting your own
+                  accounts. 0 never waits, for a streamer who talks while nobody types.
+                </p>
               </div>
-              <label class="check">
-                <input id="bridge-autostart" type="checkbox" />
-                <span>Start the bridge automatically</span>
-              </label>
-              <label class="check">
-                <input id="bridge-fallback" type="checkbox" />
-                <span>Fall back to Direct if the bridge fails</span>
-              </label>
 
-              <div class="claude-buttons">
-                <button id="bridge-start" type="button" class="secondary">Start bridge</button>
-                <button id="bridge-stop" type="button" class="secondary">Stop</button>
-                <button id="bridge-reconnect" type="button" class="secondary">Reconnect</button>
-                <button id="bridge-restart-worker" type="button" class="secondary">Recycle worker</button>
-                <button id="bridge-reset-usage" type="button" class="secondary">Reset usage</button>
+              <details class="disclosure">
+                <summary>
+                  <svg class="icon" aria-hidden="true"><use href="#i-caret-down" /></svg>
+                  Advanced
+                </summary>
+                <p class="help" id="room-refresh-help"></p>
+              </details>
+            </section>
+
+            <section class="panel-section" aria-labelledby="claude-title">
+              <div class="section-head">
+                <h4 id="claude-title">Claude</h4>
               </div>
-            </div>
+              <div class="seg" role="group" aria-label="Claude provider">
+                <button id="provider-direct" type="button" aria-pressed="false">Direct Account</button>
+                <button id="provider-bridge" type="button" aria-pressed="false">Local Bridge</button>
+              </div>
+              <p class="help" id="provider-help">
+                Direct signs this app into Claude. Local bridge uses the Claude Code CLI already
+                signed in on this PC.
+              </p>
+
+              <!-- Only the selected provider's card is shown, so there is never
+                   any doubt about which backend is answering. -->
+              <div class="card hidden" id="bridge-panel">
+                <div class="card-head">
+                  <span class="card-title">Local bridge</span>
+                  <span id="bridge-state" class="pill">Disconnected</span>
+                </div>
+                <p id="bridge-detail" class="card-detail"></p>
+
+                <!-- The handful of things worth knowing at a glance. Everything
+                     else is diagnostics and lives behind Show Details. -->
+                <dl class="facts">
+                  <div><dt>Claude</dt><dd id="bridge-claude-state">not checked</dd></div>
+                  <div><dt>Bridge</dt><dd id="bridge-conn">not checked</dd></div>
+                  <div><dt>Reply time</dt><dd id="bridge-p50">not yet</dd></div>
+                  <div><dt>Waiting to retry</dt><dd id="bridge-backoff">no</dd></div>
+                  <div><dt>Messages made</dt><dd id="bridge-requests">0</dd></div>
+                  <div><dt>Failed</dt><dd id="bridge-failures">0</dd></div>
+                  <div><dt>Tokens used</dt><dd id="bridge-tokens">0</dd></div>
+                  <div><dt>Cost so far</dt><dd id="bridge-cost">not yet</dd></div>
+                </dl>
+                <p id="bridge-error" class="error hidden"></p>
+
+                <div class="btn-row">
+                  <button id="bridge-authenticate" type="button" class="btn-sm">Sign In to Claude Code</button>
+                  <button id="bridge-test" type="button" class="btn-sm">Test Connection</button>
+                  <button id="bridge-details-toggle" type="button" class="btn-sm btn-ghost"
+                          aria-expanded="false" aria-controls="bridge-details">
+                    <span id="bridge-details-label">Show Details</span>
+                    <svg class="icon caret" aria-hidden="true"><use href="#i-caret-down" /></svg>
+                  </button>
+                </div>
+
+                <div id="bridge-details" class="details hidden">
+                  <dl class="kv">
+                    <div class="kv-row"><dt>Worker</dt><dd id="bridge-worker">none</dd></div>
+                    <div class="kv-row"><dt>Queue</dt><dd id="bridge-queue">none</dd></div>
+                    <div class="kv-row"><dt>Startup</dt><dd id="bridge-startup">not yet</dd></div>
+                    <div class="kv-row"><dt>Slowest 5%</dt><dd id="bridge-p95">not yet</dd></div>
+                    <div class="kv-row"><dt>Restarts</dt><dd id="bridge-restarts">0</dd></div>
+                    <div class="kv-row"><dt>Rate limits hit</dt><dd id="bridge-ratelimits">0</dd></div>
+                    <div class="kv-row"><dt>Avg tokens in</dt><dd id="bridge-avg-in">not yet</dd></div>
+                    <div class="kv-row"><dt>Tokens in / out</dt><dd id="bridge-inout">0</dd></div>
+                  </dl>
+                  <dl class="kv">
+                    <div class="kv-row"><dt>Endpoint</dt><dd id="bridge-endpoint" class="mono">none</dd></div>
+                    <div class="kv-row"><dt>Secret</dt><dd id="bridge-token-storage">in memory only</dd></div>
+                    <div class="kv-row"><dt>CLI</dt><dd id="bridge-cli">not checked</dd></div>
+                    <div class="kv-row"><dt>Account</dt><dd id="bridge-auth">not checked</dd></div>
+                  </dl>
+                  <p class="help" id="bridge-usage-note">Token counts are reported by Claude Code.</p>
+
+                  <div class="seg" role="group" aria-label="How the bridge is started">
+                    <button id="bridge-mode-managed" type="button" aria-pressed="false">App-managed</button>
+                    <button id="bridge-mode-manual" type="button" aria-pressed="false">I run it myself</button>
+                  </div>
+                  <p class="help" id="bridge-mode-help"></p>
+
+                  <div class="field-row hidden" id="bridge-manual-row">
+                    <label class="field">
+                      <span class="label">Port</span>
+                      <input id="bridge-port" name="bridge-port" type="number" inputmode="numeric"
+                             min="1024" max="65535" step="1" autocomplete="off" />
+                    </label>
+                    <label class="field">
+                      <span class="label">Bridge token</span>
+                      <input id="bridge-token" name="bridge-token" type="password" spellcheck="false"
+                             autocomplete="off" placeholder="Paste the token the bridge printed…" />
+                    </label>
+                  </div>
+
+                  <div class="field-row">
+                    <label class="field">
+                      <span class="label">Model</span>
+                      <input id="bridge-model" name="bridge-model" type="text" spellcheck="false" autocomplete="off" />
+                    </label>
+                    <label class="field">
+                      <span class="label">Idle recycle (min)</span>
+                      <input id="bridge-idle" name="bridge-idle" type="number" inputmode="numeric"
+                             min="0" max="1440" step="1" autocomplete="off" />
+                    </label>
+                  </div>
+                  <label class="check">
+                    <input id="bridge-autostart" name="bridge-autostart" type="checkbox" />
+                    <span>Start the bridge automatically</span>
+                  </label>
+                  <label class="check">
+                    <input id="bridge-fallback" name="bridge-fallback" type="checkbox" />
+                    <span>Fall back to Direct if the bridge fails</span>
+                  </label>
+
+                  <div class="btn-row">
+                    <button id="bridge-start" type="button" class="btn-sm">Start Bridge</button>
+                    <button id="bridge-stop" type="button" class="btn-sm">Stop</button>
+                    <button id="bridge-reconnect" type="button" class="btn-sm">Reconnect</button>
+                    <button id="bridge-restart-worker" type="button" class="btn-sm">Recycle Worker</button>
+                    <button id="bridge-reset-usage" type="button" class="btn-sm btn-ghost">Reset Usage</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card" id="direct-panel">
+                <div class="card-head">
+                  <span class="card-title">Direct account</span>
+                  <span id="claude-state" class="pill">Checking…</span>
+                </div>
+                <p id="claude-account" class="card-detail hidden"></p>
+                <p id="claude-error" class="error hidden"></p>
+
+                <dl id="claude-usage" class="facts">
+                  <div><dt>Comments</dt><dd id="usage-requests">0</dd></div>
+                  <div><dt>Tokens in</dt><dd id="usage-in">0</dd></div>
+                  <div><dt>Tokens out</dt><dd id="usage-out">0</dd></div>
+                  <div><dt>Limit</dt><dd id="usage-limit">not reported</dd></div>
+                </dl>
+                <p class="help">Token counts are estimates from message length.</p>
+
+                <div class="btn-row">
+                  <button id="claude-login" type="button" class="btn-sm">Log In to Claude</button>
+                  <button id="claude-recheck" type="button" class="btn-sm">Re-check</button>
+                  <button id="claude-logout" type="button" class="btn-sm hidden">Log Out</button>
+                  <button id="usage-reset" type="button" class="btn-sm btn-ghost">Reset Usage</button>
+                </div>
+              </div>
+            </section>
           </div>
 
-          <div class="claude-panel" id="direct-panel">
-            <div class="claude-head">
-              <span class="label">Direct account</span>
-              <span id="claude-state" class="claude-state">Checking…</span>
-            </div>
-            <p id="claude-account" class="claude-account hidden"></p>
-            <p id="claude-error" class="error hidden"></p>
-
-            <dl id="claude-usage" class="usage">
-              <div><dt>Comments</dt><dd id="usage-requests">0</dd></div>
-              <div><dt>Tokens in</dt><dd id="usage-in">0</dd></div>
-              <div><dt>Tokens out</dt><dd id="usage-out">0</dd></div>
-              <div><dt>Limit</dt><dd id="usage-limit">—</dd></div>
-            </dl>
-            <p class="help">Token counts are estimates from message length.</p>
-
-            <div class="claude-buttons">
-              <button id="claude-login" type="button" class="secondary">Log in to Claude</button>
-              <button id="claude-recheck" type="button" class="secondary">Re-check</button>
-              <button id="claude-logout" type="button" class="secondary hidden">Log out</button>
-              <button id="usage-reset" type="button" class="secondary">Reset usage</button>
-            </div>
-          </div>
-
-          <div class="actions" style="margin-top: 15px;">
-             <button id="auto-settings-save" class="primary">Save</button>
+          <div class="panel-foot">
+            <span class="help">Cadence changes apply when you save.</span>
+            <button id="auto-settings-save" type="button" class="btn-primary">Save</button>
           </div>
         </div>
       </div>
 
-      <span id="hint" class="hint">
-        <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd> switch ·
-        <kbd>Alt</kbd>+<kbd>←</kbd><kbd>→</kbd> prev / next
-      </span>
+      <div id="hint" class="hint" aria-label="Keyboard shortcuts">
+        <span class="hint-item"><kbd>Alt</kbd><kbd>1</kbd><span class="hint-to">to</span><kbd>=</kbd><span>Jump to slot</span></span>
+        <span class="hint-item"><kbd>Alt</kbd><kbd>&larr;</kbd><kbd>&rarr;</kbd><span>Cycle</span></span>
+      </div>
     </header>
 
-    <section id="switcher">
-      <div class="active-row">
-        <button id="prev" class="step" title="Previous account (Alt+Left)">←</button>
-        <div id="active" class="active">
-          <span class="empty">No accounts yet</span>
+    <section id="switcher" aria-label="Accounts">
+      <div class="rail-head">
+        <span class="rail-title">Accounts</span>
+        <span id="count" class="rail-count">0 of 12</span>
+        <div class="rail-nav">
+          <button id="prev" class="icon-btn" type="button" title="Previous account (Alt+Left)" aria-label="Previous account">
+            <svg class="icon" aria-hidden="true"><use href="#i-caret-left" /></svg>
+          </button>
+          <button id="next" class="icon-btn" type="button" title="Next account (Alt+Right)" aria-label="Next account">
+            <svg class="icon" aria-hidden="true"><use href="#i-caret-right" /></svg>
+          </button>
         </div>
-        <button id="next" class="step" title="Next account (Alt+Right)">→</button>
       </div>
-      <div class="rail-meta">
-        <span id="count">0 of 12 accounts</span>
-        <span class="tip">click an empty slot to add · right-click to remove</span>
+      <div id="active" class="active-card" aria-live="polite">
+        <span class="active-empty">No accounts yet</span>
       </div>
       <div id="chips" class="chips"></div>
+    </section>
+
+    <!-- Shown in the chat column whenever no account's chat is attached, which
+         is the only time the native chat view leaves this area uncovered. -->
+    <section id="rail-empty" class="rail-empty hidden" aria-live="polite">
+      <span class="rail-empty-icon" aria-hidden="true">
+        <svg class="icon"><use href="#i-user-plus" /></svg>
+      </span>
+      <h2 id="rail-empty-title">Add your first account</h2>
+      <p id="rail-empty-text">
+        Each slot is its own Twitch login, kept separate on this PC. Add a slot,
+        then sign in to Twitch inside it.
+      </p>
+      <button id="rail-empty-add" class="btn-primary" type="button">
+        <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+        Add Account
+      </button>
     </section>
 
     <!-- Auto Mode history --------------------------------------------------
@@ -264,33 +340,97 @@
       </button>
     </aside>
 
-    <!-- Settings ---------------------------------------------------------- -->
+    <!-- Channel ---------------------------------------------------------- -->
     <div id="settings" class="overlay hidden">
-      <div class="dialog">
-        <h2>Settings</h2>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="dialog-head">
+          <span class="dialog-icon" aria-hidden="true">
+            <svg class="icon"><use href="#i-monitor" /></svg>
+          </span>
+          <div>
+            <h2 id="settings-title">Channel</h2>
+            <p class="dialog-sub">Every account watches and chats here.</p>
+          </div>
+        </div>
 
-        <label class="field">
+        <label class="field" for="streamer-input">
           <span class="label">Streamer username</span>
-          <div class="input-row">
+          <span class="input-group">
             <span class="prefix">twitch.tv/</span>
             <input
               id="streamer-input"
+              name="channel"
+              type="text"
               spellcheck="false"
               autocomplete="off"
-              placeholder="firemkr"
+              placeholder="firemkr…"
             />
-          </div>
+          </span>
           <span class="help">
-            The channel every account watches and chats in. Changing it reloads
-            the stream and all connected chats.
+            Changing it reloads the stream and every connected chat. A pasted
+            channel link works too.
           </span>
         </label>
 
-        <p id="settings-error" class="error hidden"></p>
+        <p id="settings-error" class="form-error hidden" role="alert"></p>
 
         <div class="actions">
           <button id="settings-cancel" type="button">Cancel</button>
-          <button id="settings-save" type="button" class="primary">Save</button>
+          <button id="settings-save" type="button" class="btn-primary">Save Channel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rename ----------------------------------------------------------- -->
+    <div id="rename" class="overlay hidden">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rename-title">
+        <div class="dialog-head">
+          <span class="dialog-icon" aria-hidden="true">
+            <svg class="icon"><use href="#i-pencil" /></svg>
+          </span>
+          <div>
+            <h2 id="rename-title">Rename slot</h2>
+            <p class="dialog-sub">Only shown in this app. Twitch is not changed.</p>
+          </div>
+        </div>
+
+        <label class="field" for="rename-input">
+          <span class="label">Name</span>
+          <span class="input-group">
+            <input
+              id="rename-input"
+              name="slot-name"
+              type="text"
+              maxlength="40"
+              spellcheck="false"
+              autocomplete="off"
+            />
+          </span>
+          <span id="rename-help" class="help">Leave it empty to go back to the default name.</span>
+        </label>
+
+        <div class="actions">
+          <button id="rename-cancel" type="button">Cancel</button>
+          <button id="rename-save" type="button" class="btn-primary">Save Name</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirm ---------------------------------------------------------- -->
+    <div id="confirm" class="overlay hidden">
+      <div class="dialog dialog-sm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+        <div class="dialog-head">
+          <span id="confirm-icon" class="dialog-icon" aria-hidden="true">
+            <svg class="icon"><use id="confirm-icon-use" href="#i-sign-out" /></svg>
+          </span>
+          <div>
+            <h2 id="confirm-title">Are you sure?</h2>
+            <p id="confirm-body" class="dialog-sub"></p>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="confirm-cancel" type="button">Cancel</button>
+          <button id="confirm-ok" type="button" class="btn-primary">Confirm</button>
         </div>
       </div>
     </div>

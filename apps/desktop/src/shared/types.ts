@@ -629,11 +629,22 @@ export const CLAUDE_PARTITION = "persist:tim-claude";
 /** Layout, in CSS pixels. The renderer draws the header and the switcher
  *  panel; the main process positions the native views into the gaps. */
 export const LAYOUT = {
-  headerHeight: 52,
+  // Also the height of the title bar overlay: the header is the title bar.
+  // Must stay in sync with --header-height in renderer/styles.css.
+  headerHeight: 56,
   railWidth: 360,
-  // Fits three rows of four slot chips with ~20px of headroom. Measured at
-  // 168px the grid fit exactly, which clipped on any taller chip, so this
-  // carries slack for longer labels and different font metrics.
+  // The rail head, the selected-account card and four rows of three slot
+  // tiles, plus a few pixels of slack for different font metrics.
   // Must stay in sync with --switcher-height in renderer/styles.css.
-  switcherHeight: 188,
+  switcherHeight: 228,
+} as const;
+
+/**
+ * Window chrome colours, shared by the window background, the native title bar
+ * overlay and the renderer's tokens (`--canvas` and `--chrome`).
+ */
+export const CHROME_COLOURS = {
+  canvas: "#0b0b0e",
+  chrome: "#0f0f12",
+  captionSymbol: "#9a9aa4",
 } as const;

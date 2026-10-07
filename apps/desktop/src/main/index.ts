@@ -20,6 +20,7 @@ import {
 } from "./providers/bridge";
 import { ProviderManager } from "./providers/manager";
 import {
+  CHROME_COLOURS,
   EMPTY_BRIDGE_METRICS,
   LAYOUT,
   MAX_SLOTS,
@@ -279,8 +280,18 @@ function createWindow(): void {
     height: 900,
     minWidth: 1000,
     minHeight: 600,
-    backgroundColor: "#0a0a0f",
+    backgroundColor: CHROME_COLOURS.canvas,
     title: "Twitch Instance Manager",
+    // The app header is the title bar: Windows draws its own minimise,
+    // maximise and close buttons over the right end of it, and the header
+    // marks its empty space as draggable. This also drops the default menu
+    // bar, which only ever held Electron's stock items.
+    titleBarStyle: "hidden",
+    titleBarOverlay: {
+      color: CHROME_COLOURS.chrome,
+      symbolColor: CHROME_COLOURS.captionSymbol,
+      height: LAYOUT.headerHeight,
+    },
   });
 
   chrome = new WebContentsView({
@@ -296,6 +307,12 @@ function createWindow(): void {
   );
 
   chrome.webContents.on("before-input-event", (event, input) => {
+    // The hidden menu bar took its Toggle Developer Tools accelerator with it.
+    if (input.type === "keyDown" && input.control && input.shift && input.code === "KeyI") {
+      chrome?.webContents.toggleDevTools();
+      event.preventDefault();
+      return;
+    }
     if (input.type !== "keyDown" || !input.alt || input.control || input.meta) return;
     if (handleShortcut(input.code)) event.preventDefault();
   });
@@ -484,7 +501,7 @@ ipcMain.handle("account:login", async (_event, slot: number) => {
     height: 760,
     parent: window as unknown as BrowserWindow,
     modal: false,
-    title: `Sign in — slot ${slot}`,
+    title: `Sign in to slot ${slot}`,
     webPreferences: {
       session: session.fromPartition(partitionFor(slot)),
       contextIsolation: true,

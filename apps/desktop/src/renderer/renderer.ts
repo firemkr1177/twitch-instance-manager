@@ -391,6 +391,26 @@ const settingsError = document.getElementById("settings-error") as HTMLParagraph
 const settingsSave = document.getElementById("settings-save") as HTMLButtonElement;
 const settingsCancel = document.getElementById("settings-cancel") as HTMLButtonElement;
 
+const railEmpty = document.getElementById("rail-empty") as HTMLElement;
+const railEmptyTitle = document.getElementById("rail-empty-title") as HTMLHeadingElement;
+const railEmptyText = document.getElementById("rail-empty-text") as HTMLParagraphElement;
+const railEmptyAdd = document.getElementById("rail-empty-add") as HTMLButtonElement;
+
+const renameOverlay = document.getElementById("rename") as HTMLDivElement;
+const renameTitle = document.getElementById("rename-title") as HTMLHeadingElement;
+const renameInput = document.getElementById("rename-input") as HTMLInputElement;
+const renameHelp = document.getElementById("rename-help") as HTMLSpanElement;
+const renameSave = document.getElementById("rename-save") as HTMLButtonElement;
+const renameCancel = document.getElementById("rename-cancel") as HTMLButtonElement;
+
+const confirmOverlay = document.getElementById("confirm") as HTMLDivElement;
+const confirmIcon = document.getElementById("confirm-icon") as HTMLSpanElement;
+const confirmIconUse = document.getElementById("confirm-icon-use") as unknown as SVGUseElement;
+const confirmTitle = document.getElementById("confirm-title") as HTMLHeadingElement;
+const confirmBody = document.getElementById("confirm-body") as HTMLParagraphElement;
+const confirmOk = document.getElementById("confirm-ok") as HTMLButtonElement;
+const confirmCancel = document.getElementById("confirm-cancel") as HTMLButtonElement;
+
 const autoModeToggle = document.getElementById("auto-mode-checkbox") as HTMLInputElement;
 const autoModeGear = document.getElementById("auto-mode-gear") as HTMLButtonElement;
 const autoModeSettingsPopover = document.getElementById("auto-mode-settings-popover") as HTMLDivElement;
@@ -464,7 +484,11 @@ const bridgeP95El = document.getElementById("bridge-p95") as HTMLElement;
 const bridgeAvgInEl = document.getElementById("bridge-avg-in") as HTMLElement;
 const bridgeRestartsEl = document.getElementById("bridge-restarts") as HTMLElement;
 const bridgeRateLimitsEl = document.getElementById("bridge-ratelimits") as HTMLElement;
-const cadenceSelect = document.getElementById("cadence-mode") as HTMLSelectElement;
+const cadenceAdaptiveBtn = document.getElementById("cadence-adaptive") as HTMLButtonElement;
+const cadenceStrictBtn = document.getElementById("cadence-strict") as HTMLButtonElement;
+const autoSettingsCloseBtn = document.getElementById("auto-settings-close") as HTMLButtonElement;
+const bridgeDetailsLabel = document.getElementById("bridge-details-label") as HTMLSpanElement;
+const botLoops = document.getElementById("bot-loops") as HTMLElement;
 const cadenceHelp = document.getElementById("cadence-help") as HTMLParagraphElement;
 const roomRefreshHelp = document.getElementById("room-refresh-help") as HTMLParagraphElement;
 const botRoom = document.getElementById("bot-room") as HTMLParagraphElement;
@@ -480,6 +504,10 @@ const autoHistoryUsage = document.getElementById("auto-history-usage") as HTMLDi
 
 /** Shown in place of the live status while a Test result is still relevant. */
 let bridgeTestNote: string | null = null;
+/** The cadence mode shown in the panel. Applied as soon as it is picked. */
+let cadenceMode: "adaptive" | "strict" = "adaptive";
+/** What a measurement reads before there has been anything to measure. */
+const NOT_YET = "not yet";
 
 let current: AppState | null = null;
 /** Refreshes the live chatter count only while the popover is open. */
@@ -493,81 +521,182 @@ function keyLabel(slot: number): string {
   return "=";
 }
 
-// --- Active account banner -------------------------------------------------
+// --- Icons -----------------------------------------------------------------
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** A glyph from the sprite at the top of index.html. */
+function icon(name: string, className = "icon"): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", className);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", "#i-" + name);
+  svg.appendChild(use);
+  return svg;
+}
+
+function textButton(label: string, iconName: string, className: string): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.appendChild(icon(iconName));
+  button.appendChild(document.createTextNode(label));
+  return button;
+}
+
+/** A segmented-control option: the class styles it, the attribute tells assistive tech. */
+function setPressed(button: HTMLButtonElement, on: boolean): void {
+  button.classList.toggle("active", on);
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+}
+
+function iconButton(iconName: string, label: string, className = "icon-btn"): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.appendChild(icon(iconName));
+  return button;
+}
+
+// --- Account actions -------------------------------------------------------
+
+function confirmSignOut(account: AccountSlot): void {
+  void askConfirm({
+    title: `Sign out of ${account.label}?`,
+    body: `Slot ${account.slot}'s Twitch session is cleared on this PC. You can sign back in at any time.`,
+    confirmLabel: "Sign Out",
+    tone: "warn",
+    icon: "sign-out",
+  }).then((ok) => {
+    if (ok) void api.signOut(account.slot);
+  });
+}
+
+function confirmRemove(account: AccountSlot): void {
+  void askConfirm({
+    title: `Remove slot ${account.slot}?`,
+    body: `${account.label} comes off the rail and its saved Twitch session is deleted from this PC.`,
+    confirmLabel: "Remove Slot",
+    tone: "danger",
+    icon: "trash",
+  }).then((ok) => {
+    if (ok) void api.remove(account.slot);
+  });
+}
+
+// --- Active account card ---------------------------------------------------
 
 function renderActive(state: AppState): void {
-  active.innerHTML = "";
+  active.replaceChildren();
   const account = state.accounts.find(
     (a) => a.slot === state.selectedSlot && a.configured,
   );
 
   if (!account) {
     const empty = document.createElement("span");
-    empty.className = "empty";
+    empty.className = "active-empty";
     empty.textContent = state.accounts.some((a) => a.configured)
       ? "No account selected"
-      : "No accounts yet — click a slot below";
+      : "No accounts yet";
     active.appendChild(empty);
     return;
   }
 
-  const slot = document.createElement("span");
-  slot.className = "slot";
-  slot.textContent = keyLabel(account.slot);
+  const avatar = document.createElement("span");
+  avatar.className = "avatar " + loginColourClass(account.login ?? account.label);
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.textContent = account.label.trim().charAt(0) || String(account.slot);
+
+  const meta = document.createElement("div");
+  meta.className = "active-meta";
 
   const name = document.createElement("span");
-  name.className = "name";
+  name.className = "active-name";
   name.textContent = account.label;
   name.title = "Double-click to rename";
-  name.addEventListener("dblclick", () => {
-    const next = prompt("Name this slot", account.label);
-    if (next !== null) void api.rename(account.slot, next);
+  name.addEventListener("dblclick", () => openRename(account));
+
+  const sub = document.createElement("span");
+  sub.className = "active-sub" + (account.signedIn ? "" : " warn");
+  if (account.signedIn) {
+    const who = document.createElement("span");
+    who.className = "login";
+    const login = account.login ?? "";
+    // The label is usually the login already; repeating it says nothing.
+    who.textContent =
+      login && login.toLowerCase() !== account.label.toLowerCase()
+        ? `Signed in as ${login}`
+        : "Signed in";
+    sub.appendChild(who);
+    sub.appendChild(document.createTextNode(` · Alt+${keyLabel(account.slot)}`));
+  } else {
+    sub.appendChild(icon("warn"));
+    sub.appendChild(document.createTextNode("Not signed in"));
+  }
+
+  meta.appendChild(name);
+  meta.appendChild(sub);
+
+  const actions = document.createElement("div");
+  actions.className = "active-actions";
+
+  const auth = account.signedIn
+    ? textButton("Sign Out", "sign-out", "btn-sm")
+    : textButton("Sign In", "sign-in", "btn-sm btn-primary");
+  auth.addEventListener("click", () => {
+    if (account.signedIn) confirmSignOut(account);
+    else void api.login(account.slot);
   });
 
-  const status = document.createElement("button");
-  status.className = "state " + (account.signedIn ? "in" : "out");
-  status.textContent = account.signedIn ? "sign out" : "sign in";
-  status.style.background = "transparent";
-  status.style.border = "none";
-  status.style.padding = "0";
-  status.addEventListener("click", () => {
-    if (account.signedIn) {
-      if (confirm(`Sign out of slot ${account.slot} (${account.label})?`)) {
-        void api.signOut(account.slot);
-      }
-    } else {
-      void api.login(account.slot);
-    }
-  });
+  const rename = iconButton("pencil", `Rename slot ${account.slot}`);
+  rename.addEventListener("click", () => openRename(account));
 
-  active.appendChild(slot);
-  active.appendChild(name);
-  active.appendChild(status);
+  const remove = iconButton("trash", `Remove slot ${account.slot}`, "icon-btn danger");
+  remove.addEventListener("click", () => confirmRemove(account));
+
+  actions.appendChild(auth);
+  actions.appendChild(rename);
+  actions.appendChild(remove);
+
+  active.appendChild(avatar);
+  active.appendChild(meta);
+  active.appendChild(actions);
 }
 
 // --- Slot grid -------------------------------------------------------------
 
 function renderChips(state: AppState): void {
-  chips.innerHTML = "";
+  chips.replaceChildren();
 
   for (const account of state.accounts) {
     const chip = document.createElement("button");
+    chip.type = "button";
+
+    const key = document.createElement("span");
+    key.className = "key";
+    key.textContent = keyLabel(account.slot);
 
     if (!account.configured) {
       chip.className = "chip empty-slot";
-      chip.textContent = keyLabel(account.slot);
       chip.title = `Add an account in slot ${account.slot}`;
+      chip.setAttribute("aria-label", `Add an account in slot ${account.slot}`);
+      chip.appendChild(icon("plus"));
+      chip.appendChild(key);
       chip.addEventListener("click", () => void api.enable(account.slot));
       chips.appendChild(chip);
       continue;
     }
 
-    chip.className = "chip" + (account.slot === state.selectedSlot ? " active" : "");
-    chip.title = `${account.label} — Alt+${keyLabel(account.slot)}`;
-
-    const key = document.createElement("span");
-    key.className = "key";
-    key.textContent = keyLabel(account.slot);
+    const selected = account.slot === state.selectedSlot;
+    chip.className = "chip" + (selected ? " active" : "");
+    if (selected) chip.setAttribute("aria-current", "true");
+    chip.title =
+      `${account.label}, Alt+${keyLabel(account.slot)}` +
+      (account.signedIn ? "" : ". Not signed in") +
+      ". Right-click to remove.";
 
     const name = document.createElement("span");
     name.className = "name";
@@ -575,33 +704,65 @@ function renderChips(state: AppState): void {
 
     chip.appendChild(key);
     chip.appendChild(name);
-
-    if (!account.signedIn) {
-      const warn = document.createElement("span");
-      warn.className = "warn";
-      warn.textContent = "!";
-      warn.title = "Not signed in";
-      chip.appendChild(warn);
-    }
+    if (!account.signedIn) chip.appendChild(icon("warn", "icon warn"));
 
     chip.addEventListener("click", () => void api.select(account.slot));
     chip.addEventListener("contextmenu", (event) => {
       event.preventDefault();
-      if (confirm(`Remove slot ${account.slot}? Its saved Twitch session is deleted.`)) {
-        void api.remove(account.slot);
-      }
+      confirmRemove(account);
     });
 
     chips.appendChild(chip);
   }
 }
 
+/** What the chat column says while no account's chat is attached to it. */
+function renderRailEmpty(state: AppState): void {
+  const anyConfigured = state.accounts.some((a) => a.configured);
+  const attached = state.accounts.some(
+    (a) => a.configured && a.slot === state.selectedSlot,
+  );
+  railEmpty.classList.toggle("hidden", attached);
+  if (attached) return;
+
+  if (anyConfigured) {
+    railEmptyTitle.textContent = "No account selected";
+    railEmptyText.textContent =
+      "Pick an account above to open its chat, or hold Alt and press its key.";
+  } else {
+    railEmptyTitle.textContent = "Add your first account";
+    railEmptyText.textContent =
+      "Each slot is its own Twitch login, kept separate on this PC. Add a slot, then sign in to Twitch inside it.";
+  }
+  railEmptyAdd.classList.toggle(
+    "hidden",
+    anyConfigured || state.accounts.every((a) => a.configured),
+  );
+}
+
+/**
+ * State is pushed several times a second while anything is running. The rail
+ * only changes when an account or the selection does, so it is rebuilt only
+ * then: no hover flicker, and keyboard focus on a tile survives.
+ */
+let railSignature = "";
+
+function renderRail(state: AppState): void {
+  const signature = JSON.stringify([state.selectedSlot, state.accounts]);
+  if (signature === railSignature) return;
+  railSignature = signature;
+  renderActive(state);
+  renderChips(state);
+  renderRailEmpty(state);
+}
+
 function render(state: AppState): void {
   current = state;
-  channelName.textContent = state.channel || "—";
+  channelName.textContent = state.channel || "Choose a channel";
+  channelName.classList.toggle("unset", !state.channel);
   const configured = state.accounts.filter((a) => a.configured).length;
-  count.textContent = `${configured} of ${state.accounts.length} accounts`;
-  
+  count.textContent = `${configured} of ${state.accounts.length}`;
+
   if (autoModeToggle.checked !== state.autoModeEnabled) {
     autoModeToggle.checked = state.autoModeEnabled;
   }
@@ -616,8 +777,7 @@ function render(state: AppState): void {
   renderBot(state.bot);
   renderHistoryUsage(state);
   renderProvider(state);
-  renderActive(state);
-  renderChips(state);
+  renderRail(state);
 }
 
 // --- Claude status ---------------------------------------------------------
@@ -661,7 +821,7 @@ function renderClaude(claude: ClaudeStatus): void {
     claudeError.classList.add("hidden");
   }
 
-  claudeLoginBtn.textContent = claude.loggedIn ? "Switch account" : "Log in to Claude";
+  claudeLoginBtn.textContent = claude.loggedIn ? "Switch Account" : "Log In to Claude";
   claudeLogoutBtn.classList.toggle("hidden", !claude.loggedIn);
 
   const usage = claude.usage;
@@ -679,7 +839,7 @@ function renderClaude(claude: ClaudeStatus): void {
   } else if (usage.limitState) {
     usageLimit.textContent = usage.limitState.replace(/_/g, " ");
   } else {
-    usageLimit.textContent = "\u2014";
+    usageLimit.textContent = "not reported";
   }
 }
 
@@ -707,11 +867,11 @@ const FAILURE_LABEL: Record<string, string> = {
   queue_full: "Queue full",
 };
 
-const ms = (value: number | null): string => (value === null ? "—" : `${Math.round(value)} ms`);
+const ms = (value: number | null): string => (value === null ? NOT_YET : `${Math.round(value)} ms`);
 
 /** Latency in the unit a person thinks in. 4200ms means nothing; 4.2s does. */
 const seconds = (value: number | null): string =>
-  value === null ? "—" : value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(1)}s`;
+  value === null ? NOT_YET : value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(1)}s`;
 
 /**
  * One line that says whether Claude itself can answer right now.
@@ -733,14 +893,14 @@ function claudeStateLabel(bridge: BridgeStatus): { text: string; tone: "ok" | "b
     return { text: label, tone: "warn" };
   }
   if (bridge.authenticated === true) return { text: "Ready", tone: "ok" };
-  return { text: "—", tone: "warn" };
+  return { text: "not checked", tone: "warn" };
 }
 
 function renderProvider(state: AppState): void {
   const { kind, bridge, bridgeUsage, fallbackToDirect, autoStart, idleMinutes } = state.provider;
 
-  providerDirectBtn.classList.toggle("active", kind === "direct");
-  providerBridgeBtn.classList.toggle("active", kind === "bridge");
+  setPressed(providerDirectBtn, kind === "direct");
+  setPressed(providerBridgeBtn, kind === "bridge");
   // Only the selected provider's panel is shown, so there is never any doubt
   // about which backend is actually answering.
   bridgePanel.classList.toggle("hidden", kind !== "bridge");
@@ -764,11 +924,11 @@ function renderProvider(state: AppState): void {
   const worker = bridge.worker;
   bridgeConn.textContent = BRIDGE_LABEL[bridge.state] + (worker?.warm ? ", warm" : "");
   bridgeWorkerEl.textContent = !worker
-    ? "—"
+    ? "none"
     : worker.warm
       ? `warm${worker.uptimeMs === null ? "" : ` (${Math.round(worker.uptimeMs / 1000)}s)`}`
       : worker.state;
-  bridgeQueueEl.textContent = worker ? `${worker.queueDepth} / ${worker.queueLimit}` : "—";
+  bridgeQueueEl.textContent = worker ? `${worker.queueDepth} of ${worker.queueLimit}` : "none";
 
   const backoff = bridge.backoff;
   // Plain words: "no" is the answer people want here, not "not active".
@@ -787,14 +947,14 @@ function renderProvider(state: AppState): void {
         : "this session only";
   bridgeCli.textContent =
     bridge.cliInstalled === null
-      ? "—"
+      ? "not checked"
       : bridge.cliInstalled
         ? bridge.cliVersion ?? "installed"
         : "not found";
   // Whether the CLI is signed in — never who, and never any credential.
   bridgeAuth.textContent =
     bridge.authenticated === null
-      ? "—"
+      ? "not checked"
       : bridge.authenticated
         ? "signed in" + (bridge.authMethod ? " (" + bridge.authMethod + ")" : "")
         : "signed out";
@@ -807,13 +967,13 @@ function renderProvider(state: AppState): void {
     bridgeUsage.inputTokens + bridgeUsage.cacheCreationTokens + bridgeUsage.cacheReadTokens + bridgeUsage.outputTokens;
   bridgeTokens.textContent = formatCount(processed);
   bridgeTokens.title =
-    `${bridgeUsage.inputTokens.toLocaleString()} uncached input · ${bridgeUsage.cacheCreationTokens.toLocaleString()} written to cache · ` +
-    `${bridgeUsage.cacheReadTokens.toLocaleString()} read from cache · ${bridgeUsage.outputTokens.toLocaleString()} output`;
+    `${bridgeUsage.inputTokens.toLocaleString()} uncached input, ${bridgeUsage.cacheCreationTokens.toLocaleString()} written to cache, ` +
+    `${bridgeUsage.cacheReadTokens.toLocaleString()} read from cache, ${bridgeUsage.outputTokens.toLocaleString()} output`;
   bridgeCost.textContent =
-    bridgeUsage.costUsd === null ? "—" : "$" + bridgeUsage.costUsd.toFixed(3);
+    bridgeUsage.costUsd === null ? NOT_YET : "$" + bridgeUsage.costUsd.toFixed(3);
   bridgeInOut.textContent =
-    `${formatCount(bridgeUsage.inputTokens)} new · ${formatCount(bridgeUsage.cacheCreationTokens)} cache-write · ` +
-    `${formatCount(bridgeUsage.cacheReadTokens)} cache-read / ${formatCount(bridgeUsage.outputTokens)} out`;
+    `${formatCount(bridgeUsage.inputTokens)} new, ${formatCount(bridgeUsage.cacheCreationTokens)} cache write, ` +
+    `${formatCount(bridgeUsage.cacheReadTokens)} cache read, ${formatCount(bridgeUsage.outputTokens)} out`;
   // Never present a guess as a measurement.
   bridgeUsageNote.textContent = bridgeUsage.exact
     ? "Token counts are reported by Claude Code."
@@ -834,13 +994,13 @@ function renderProvider(state: AppState): void {
   bridgeStartupEl.textContent = ms(metrics.startupMsP50);
   bridgeP95El.textContent = ms(metrics.latencyP95);
   bridgeAvgInEl.textContent =
-    metrics.averageInputTokens === null ? "—" : metrics.averageInputTokens.toLocaleString();
+    metrics.averageInputTokens === null ? NOT_YET : metrics.averageInputTokens.toLocaleString();
   bridgeRestartsEl.textContent = `${metrics.workerRestarts}${metrics.workerCrashes > 0 ? ` (${metrics.workerCrashes} crash)` : ""}`;
   bridgeRateLimitsEl.textContent = `${metrics.rateLimitEvents + metrics.usageExhaustedEvents}`;
 
   const managed = bridge.launchMode === "managed";
-  bridgeModeManagedBtn.classList.toggle("active", managed);
-  bridgeModeManualBtn.classList.toggle("active", !managed);
+  setPressed(bridgeModeManagedBtn, managed);
+  setPressed(bridgeModeManualBtn, !managed);
   bridgeManualRow.classList.toggle("hidden", managed);
   bridgeModeHelp.textContent = managed
     ? "The app starts the bridge over a private local pipe and gives it a one-off " +
@@ -867,7 +1027,7 @@ function renderProvider(state: AppState): void {
   // Signing in only means anything once the bridge is there to run the flow.
   bridgeAuthenticateBtn.disabled = bridge.state === "disconnected" || bridge.cliInstalled === false;
   bridgeAuthenticateBtn.textContent =
-    bridge.authenticated === true ? "Re-check sign-in" : "Authenticate Claude";
+    bridge.authenticated === true ? "Re-check Sign-in" : "Sign In to Claude Code";
 }
 
 /** Keeps a button honest while a slow lifecycle call is in flight. */
@@ -968,7 +1128,7 @@ bridgeStopBtn.addEventListener("click", () => {
 });
 bridgeReconnectBtn.addEventListener("click", () => {
   bridgeTestNote = null;
-  void busy(bridgeReconnectBtn, "…", () => api.restartBridge());
+  void busy(bridgeReconnectBtn, "Reconnecting…", () => api.restartBridge());
 });
 bridgeResetUsageBtn.addEventListener("click", () => {
   void api.resetBridgeUsage();
@@ -980,7 +1140,7 @@ bridgeTestBtn.addEventListener("click", () => {
       bridgeTestNote = "The bridge is not available.";
     } else if (result.ok) {
       const reply = (result.text ?? "").trim().slice(0, 40);
-      bridgeTestNote = "Test passed in " + result.latencyMs + " ms — Claude replied: " + reply;
+      bridgeTestNote = "Test passed in " + result.latencyMs + " ms. Claude replied: " + reply;
     } else {
       bridgeTestNote = result.message ?? "Test failed (" + (result.error ?? "unknown") + ").";
     }
@@ -1030,7 +1190,7 @@ function renderBot(bot: BotStatus): void {
     // The feed underneath already shows the message itself.
     botLast.textContent = parts.join(", ");
     // Model calls per successful message is the number that matters.
-    const perMessage = bot.sent > 0 ? (bot.modelCalls / bot.sent).toFixed(2) : "—";
+    const perMessage = bot.sent > 0 ? (bot.modelCalls / bot.sent).toFixed(2) : "none";
     // The realised distribution of what actually reached Twitch, next to the
     // reference it is calibrated against, plus any drift warnings. Kept in
     // the tooltip: the panel itself stays minimal.
@@ -1045,7 +1205,7 @@ function renderBot(bot: BotStatus): void {
               ? `reference ${ref.id}${ref.calibrated ? "" : " (uncalibrated)"}: 1-word ${ref.metrics.length.oneWord}% · ≤3 ${ref.metrics.length.leThree}% · ≥8 ${ref.metrics.length.geEight}% · caps ${ref.metrics.casing.caps}% · lower ${ref.metrics.casing.lower}% · ? ${ref.metrics.question}% · emoji ${ref.metrics.emoji}% · punct ${ref.metrics.punctuation.any}%`
               : "",
             realised?.cost.inputTokensPerSent !== null && realised?.cost.inputTokensPerSent !== undefined
-              ? `${realised.cost.inputTokensPerSent} prompt tokens per sent message${realised.cost.costPerSent !== null ? ` · ${realised.cost.costPerSent} per sent` : ""} · latency p50 ${realised.cost.latencyP50Ms ?? "—"} ms, p95 ${realised.cost.latencyP95Ms ?? "—"} ms`
+              ? `${realised.cost.inputTokensPerSent} prompt tokens per sent message${realised.cost.costPerSent !== null ? ` · ${realised.cost.costPerSent} per sent` : ""} · latency p50 ${realised.cost.latencyP50Ms ?? "none"} ms, p95 ${realised.cost.latencyP95Ms ?? "none"} ms`
               : "",
             ...(realised?.warnings ?? []).map((line) => `warning: ${line}`),
             ...(realised?.quality ?? []).map((line) => `pattern: ${line}`),
@@ -1064,7 +1224,7 @@ function renderBot(bot: BotStatus): void {
       ? [
           `${bot.modelCalls} model calls (${perMessage} per sent message) · ${gen.candidatesGenerated} candidates, ${gen.candidatesValid} kept, ${gen.candidatesInvalidated} invalidated · buffer ${gen.queueValid}/${gen.queueDepth}${gen.starvation > 0 ? ` · starved ${gen.starvation}×` : ""}`,
           `tokens: ${gen.tokens.input.toLocaleString()} new · ${gen.tokens.cacheWrite.toLocaleString()} cache-write · ${gen.tokens.cacheRead.toLocaleString()} cache-read · ${gen.tokens.output.toLocaleString()} out${gen.tokens.costUsd !== null ? ` · ${gen.tokens.costUsd.toFixed(3)}` : ""}${gen.tokensPerSent !== null ? ` · ${gen.tokensPerSent} per sent` : ""}`,
-          `model session: ${gen.epoch.persistent ? `turn ${gen.epoch.turns}, ${gen.epoch.contextTokens.toLocaleString()} context tokens, ${gen.epoch.resets} resets` : "no session (snapshot every call)"} · latency p50 ${gen.latencyP50Ms ?? "—"} ms, p95 ${gen.latencyP95Ms ?? "—"} ms`,
+          `model session: ${gen.epoch.persistent ? `turn ${gen.epoch.turns}, ${gen.epoch.contextTokens.toLocaleString()} context tokens, ${gen.epoch.resets} resets` : "no session (snapshot every call)"} · latency p50 ${gen.latencyP50Ms ?? "none"} ms, p95 ${gen.latencyP95Ms ?? "none"} ms`,
           Object.keys(gen.invalidatedBy).length > 0
             ? "invalidated: " + Object.entries(gen.invalidatedBy).map(([k, v]) => `${k} ${v}`).join(", ")
             : "",
@@ -1072,10 +1232,10 @@ function renderBot(bot: BotStatus): void {
       : [];
     const cadenceLines = cadence
       ? [
-          `cadence ${cadence.mode} ${cadence.minMs / 1000}–${cadence.maxMs / 1000}s · gaps p50 ${cadence.gapP50Ms === null ? "—" : (cadence.gapP50Ms / 1000).toFixed(1) + "s"}, p90 ${cadence.gapP90Ms === null ? "—" : (cadence.gapP90Ms / 1000).toFixed(1) + "s"}${cadence.gapsInBand === null ? "" : ` · ${Math.round(cadence.gapsInBand * 100)}% in band`} · ${cadence.attempts} attempts${cadence.lastHold ? ` · holding: ${cadence.lastHold}` : ""}`,
+          `cadence ${cadence.mode} ${cadence.minMs / 1000}-${cadence.maxMs / 1000}s · gaps p50 ${cadence.gapP50Ms === null ? "none" : (cadence.gapP50Ms / 1000).toFixed(1) + "s"}, p90 ${cadence.gapP90Ms === null ? "none" : (cadence.gapP90Ms / 1000).toFixed(1) + "s"}${cadence.gapsInBand === null ? "" : ` · ${Math.round(cadence.gapsInBand * 100)}% in band`} · ${cadence.attempts} attempts${cadence.lastHold ? ` · holding: ${cadence.lastHold}` : ""}`,
           cadence.mode === "strict"
             ? `strict: ${cadence.strictReroutes} semantic reroutes, 0 semantic holds`
-            : `adaptive: ${cadence.semanticHolds} semantic holds${Object.keys(cadence.semanticHoldsBy).length > 0 ? " — " + Object.entries(cadence.semanticHoldsBy).map(([k, v]) => `${k} ${v}`).join(", ") : ""}`,
+            : `adaptive: ${cadence.semanticHolds} semantic holds${Object.keys(cadence.semanticHoldsBy).length > 0 ? ": " + Object.entries(cadence.semanticHoldsBy).map(([k, v]) => `${k} ${v}`).join(", ") : ""}`,
         ]
       : [];
     botLast.title =
@@ -1127,17 +1287,14 @@ function renderLoopState(bot: BotStatus): void {
   const cadence = bot.cadence;
   const gen = bot.generation;
   if (!bot.running || !room || !cadence || !gen) {
-    botRoom.classList.add("hidden");
-    botSend.classList.add("hidden");
-    botGeneration.classList.add("hidden");
+    botLoops.classList.add("hidden");
     return;
   }
 
-  const action = room.action ? " · " + room.action : "";
-  botRoom.textContent = `Room: ${room.note}${action}`;
+  const action = room.action ? ", " + room.action : "";
+  botRoom.textContent = room.note + action;
   botRoom.title = `${room.energy}, ${room.phase}${room.topics.length > 0 ? ` · on ${room.topics.slice(0, 3).join(", ")}` : ""} · ` +
     `${room.updates} updates${room.updatesPerMinute !== null ? ` (${room.updatesPerMinute}/min)` : ""}, ${room.linesIngested} lines · refresh auto (${room.pollMs} ms floor)`;
-  botRoom.classList.remove("hidden");
 
   // The send clock, on its own terms. A semantic hold is named as adaptive's
   // choice; everything else names the thing actually in the way.
@@ -1146,29 +1303,28 @@ function renderLoopState(bot: BotStatus): void {
   if (cadence.lastHoldKind === "semantic") send = `Adaptive hold: ${cadence.lastHold}`;
   else if (cadence.lastHoldKind === "starved") send = "Waiting for candidates";
   else if (cadence.lastHold) send = `Hold: ${cadence.lastHold}`;
-  else if (cadence.sendTargetAt !== null) send = `Next send in ${seconds(cadence.sendTargetAt - now)}`;
+  else if (cadence.sendTargetAt !== null && cadence.sendTargetAt > now) send = `Next send in ${seconds(cadence.sendTargetAt - now)}`;
   else send = "Next send due";
   const band = cadence.gapsInBand === null ? "" : ` · ${Math.round(cadence.gapsInBand * 100)}% in band`;
-  botSend.textContent = `Send: ${send}`;
+  botSend.textContent = send;
   botSend.title =
-    `${cadence.mode} ${cadence.minMs / 1000}–${cadence.maxMs / 1000}s · gap p50 ${cadence.gapP50Ms === null ? "—" : seconds(cadence.gapP50Ms)}, ` +
-    `p90 ${cadence.gapP90Ms === null ? "—" : seconds(cadence.gapP90Ms)}${band} · ${cadence.attempts} attempts, ${bot.sent} sent · ` +
+    `${cadence.mode} ${cadence.minMs / 1000}-${cadence.maxMs / 1000}s · gap p50 ${cadence.gapP50Ms === null ? "none" : seconds(cadence.gapP50Ms)}, ` +
+    `p90 ${cadence.gapP90Ms === null ? "none" : seconds(cadence.gapP90Ms)}${band} · ${cadence.attempts} attempts, ${bot.sent} sent · ` +
     `lead ${cadence.dispatchLeadMs} ms` +
     (cadence.mode === "strict"
       ? ` · ${cadence.strictReroutes} semantic reroutes`
       : ` · ${cadence.semanticHolds} semantic holds`) +
     (Object.keys(cadence.blockedBy).length > 0 ? `\nblocked: ${Object.entries(cadence.blockedBy).map(([k, v]) => `${k} ${v}`).join(", ")}` : "");
-  botSend.classList.remove("hidden");
 
   const refill = gen.refillInFlight ? "running" : gen.refillHold ? `held (${gen.refillHold})` : "idle";
-  botGeneration.textContent = `Candidates: ${gen.queueValid} valid · Refill: ${refill}`;
+  botGeneration.textContent = `${gen.queueValid} valid, refill ${refill}`;
   botGeneration.title =
     `refill at ≤${gen.refillDepth} valid · ${gen.refills} refills · ${gen.calls} model calls` +
     `${gen.callsPerMinute !== null ? ` (${gen.callsPerMinute}/min)` : ""}` +
     `${gen.callsPerSent !== null ? `, ${gen.callsPerSent} per sent message` : ""}\n` +
     `starvation ${gen.starvation} episodes, ${(gen.starvationMs / 1000).toFixed(1)}s total, worst ${(gen.starvationMaxMs / 1000).toFixed(1)}s` +
     `${gen.starvingForMs !== null ? ` · starving now for ${seconds(gen.starvingForMs)}` : ""}`;
-  botGeneration.classList.remove("hidden");
+  botLoops.classList.remove("hidden");
 }
 
 /** Shows whether the channel currently clears the "people in chat" bar. */
@@ -1191,10 +1347,10 @@ async function refreshChatterCount(): Promise<void> {
   // Naming them is the whole point: "1" is unarguable, "1 (firemkr)" is
   // checkable against what is on screen.
   const who = count > 0 ? " (" + names.slice(0, 3).join(", ") + ")" : "";
-  chatterLive.textContent =
-    count >= needed
-      ? "Right now: " + count + who + " \u2014 enough to talk."
-      : "Right now: " + count + who + " \u2014 holding.";
+  const enough = count >= needed;
+  chatterLive.textContent = count + " right now" + who + (enough ? ", enough to talk" : ", holding");
+  chatterLive.classList.toggle("ok", enough);
+  chatterLive.classList.toggle("warn", !enough);
 }
 
 // --- Auto Mode history -----------------------------------------------------
@@ -1377,22 +1533,146 @@ autoHistoryJump.addEventListener("click", scrollHistoryToNewest);
 
 api.onAutoModeHistory(renderAutoHistory);
 
-// --- Settings --------------------------------------------------------------
+// --- Dialogs ---------------------------------------------------------------
+
+/** The dialog currently on screen, if any. Only one is ever open. */
+let openOverlay: HTMLElement | null = null;
+
+function openModal(overlay: HTMLElement, focus: () => void): void {
+  if (openOverlay && openOverlay !== overlay) openOverlay.classList.add("hidden");
+  openOverlay = overlay;
+  overlay.classList.remove("hidden");
+  // Without this the dialog renders behind the native stream and chat views.
+  void api.setOverlay(true).then(focus);
+}
+
+function closeModal(overlay: HTMLElement): void {
+  overlay.classList.add("hidden");
+  if (openOverlay === overlay) openOverlay = null;
+  void api.setOverlay(false);
+}
+
+/** Escape, a backdrop click and Cancel all mean "no". */
+function dismissOpenModal(): void {
+  if (openOverlay === confirmOverlay) settleConfirm(false);
+  else if (openOverlay) closeModal(openOverlay);
+}
+
+for (const overlay of [settings, renameOverlay, confirmOverlay]) {
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay && openOverlay === overlay) dismissOpenModal();
+  });
+}
+
+document.addEventListener("keydown", (event) => {
+  if (!openOverlay) {
+    if (event.key === "Escape" && !autoModeSettingsPopover.classList.contains("hidden")) {
+      event.preventDefault();
+      closeAutoSettings();
+    }
+    return;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    dismissOpenModal();
+    return;
+  }
+  // Keep Tab inside the dialog; the page behind it is not reachable anyway.
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    openOverlay.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled])"),
+  );
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (!first || !last) return;
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+// Confirm ---------------------------------------------------------------------
+
+interface ConfirmOptions {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  tone: "warn" | "danger";
+  icon: string;
+}
+
+let confirmResolve: ((ok: boolean) => void) | null = null;
+
+/** An in-app replacement for window.confirm, in the app's own style. */
+function askConfirm(options: ConfirmOptions): Promise<boolean> {
+  settleConfirm(false);
+  confirmTitle.textContent = options.title;
+  confirmBody.textContent = options.body;
+  confirmOk.textContent = options.confirmLabel;
+  confirmOk.className = options.tone === "danger" ? "btn-danger" : "btn-primary";
+  confirmIcon.className = "dialog-icon " + options.tone;
+  confirmIconUse.setAttribute("href", "#i-" + options.icon);
+  // Cancel takes focus, so a stray Enter never confirms something destructive.
+  openModal(confirmOverlay, () => confirmCancel.focus());
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+  });
+}
+
+function settleConfirm(ok: boolean): void {
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  if (!resolve) return;
+  closeModal(confirmOverlay);
+  resolve(ok);
+}
+
+confirmOk.addEventListener("click", () => settleConfirm(true));
+confirmCancel.addEventListener("click", () => settleConfirm(false));
+
+// Rename ----------------------------------------------------------------------
+
+let renameSlot: number | null = null;
+
+function openRename(account: AccountSlot): void {
+  renameSlot = account.slot;
+  renameTitle.textContent = `Rename slot ${account.slot}`;
+  renameInput.value = account.label;
+  renameHelp.textContent = `Leave it empty to use “Account ${account.slot}”.`;
+  openModal(renameOverlay, () => {
+    renameInput.focus();
+    renameInput.select();
+  });
+}
+
+function saveRename(): void {
+  if (renameSlot !== null) void api.rename(renameSlot, renameInput.value);
+  renameSlot = null;
+  closeModal(renameOverlay);
+}
+
+renameSave.addEventListener("click", saveRename);
+renameCancel.addEventListener("click", () => closeModal(renameOverlay));
+renameInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") saveRename();
+});
+
+// Channel ---------------------------------------------------------------------
 
 function showSettings(): void {
   settingsError.classList.add("hidden");
   streamerInput.value = current?.channel ?? "";
-  settings.classList.remove("hidden");
-  // Without this the dialog renders behind the native stream view.
-  void api.setOverlay(true).then(() => {
+  openModal(settings, () => {
     streamerInput.focus();
     streamerInput.select();
   });
 }
 
 function hideSettings(): void {
-  settings.classList.add("hidden");
-  void api.setOverlay(false);
+  closeModal(settings);
 }
 
 function saveSettings(): void {
@@ -1400,11 +1680,12 @@ function saveSettings(): void {
   // Accept a pasted URL as well as a bare username.
   const value = raw.replace(/^(?:https?:\/\/)?(?:www\.)?twitch\.tv\//i, "").split(/[/?#]/)[0] ?? "";
 
-  // Twitch logins: 4–25 chars, letters/digits/underscore.
+  // Twitch logins: 4 to 25 chars, letters/digits/underscore.
   if (!/^[a-zA-Z0-9_]{4,25}$/.test(value)) {
     settingsError.textContent =
-      "Enter a valid Twitch username (4–25 letters, numbers or underscores).";
+      "That isn’t a Twitch username. Use 4 to 25 letters, numbers or underscores, or paste the channel link.";
     settingsError.classList.remove("hidden");
+    streamerInput.focus();
     return;
   }
 
@@ -1427,7 +1708,8 @@ function openAutoSettings(): void {
   minInterval.value = current?.minInterval?.toString() ?? "10";
   maxInterval.value = current?.maxInterval?.toString() ?? "30";
   minChatters.value = current?.minChatters?.toString() ?? "1";
-  cadenceSelect.value = current?.cadenceMode ?? "adaptive";
+  cadenceMode = current?.cadenceMode ?? "adaptive";
+  renderCadenceButtons();
   renderCadenceHelp();
   void api.setOverlay(true);
   // The history sits beside the panel, so it opens and closes with it. The
@@ -1488,29 +1770,40 @@ function renderCadenceHelp(): void {
   const max = parseInt(maxInterval.value, 10) || current?.maxInterval || 20;
   const perAccount = accounts > 1 ? Math.min(30, Math.max(2, min * (accounts - 1))) : Math.max(2, min);
   cadenceHelp.textContent =
-    cadenceSelect.value === "strict"
-      ? `One message in chat every ${min}–${max}s from whichever account is free, measured between messages that landed. ` +
-        `When chat has already reacted to something, that changes what gets said, not whether anything does. ` +
-        `Only Twitch's own limits, a missing account, a provider failure or a send problem slow it down. Each account still waits about ${perAccount}s between its own messages.`
-      : `One message every ${min}–${max}s while real people are talking or something is happening. ` +
-        `A dead room, a beat chat has already reacted to, or a room your accounts already dominate stays quiet. Each account still waits about ${perAccount}s between its own messages.`;
+    cadenceMode === "strict"
+      ? `One message every ${min} to ${max} seconds from whichever account is free, as long as an account can send. ` +
+        `What chat is doing changes what gets said, not whether anything does. Each account waits about ${perAccount}s between its own messages.`
+      : `One message every ${min} to ${max} seconds while real people are talking or something is happening. ` +
+        `A dead room, a moment chat has already reacted to, or a room your accounts dominate stays quiet. Each account waits about ${perAccount}s between its own messages.`;
   // Room refresh is internal and automatic: chat events drive it, and the
   // poll floor underneath exists only because Twitch's DOM has no event.
   roomRefreshHelp.textContent =
-    "Room refresh: Auto — chat events update topics, facts and reaction phase as they arrive. " +
-    "This is not the message cadence above and has no setting.";
+    "Room refresh is automatic: chat events update topics, facts and reaction phase as they arrive. " +
+    "It is separate from the message cadence and has no setting.";
 }
 
-cadenceSelect.addEventListener("change", () => {
+function renderCadenceButtons(): void {
+  setPressed(cadenceAdaptiveBtn, cadenceMode === "adaptive");
+  setPressed(cadenceStrictBtn, cadenceMode === "strict");
+}
+
+function pickCadence(mode: "adaptive" | "strict"): void {
+  cadenceMode = mode;
+  renderCadenceButtons();
   renderCadenceHelp();
-  void api.setCadenceMode(cadenceSelect.value === "strict" ? "strict" : "adaptive");
-});
+  void api.setCadenceMode(mode);
+}
+
+cadenceAdaptiveBtn.addEventListener("click", () => pickCadence("adaptive"));
+cadenceStrictBtn.addEventListener("click", () => pickCadence("strict"));
+autoSettingsCloseBtn.addEventListener("click", closeAutoSettings);
 minInterval.addEventListener("input", renderCadenceHelp);
 maxInterval.addEventListener("input", renderCadenceHelp);
 
 bridgeDetailsToggle.addEventListener("click", () => {
   const hidden = bridgeDetails.classList.toggle("hidden");
-  bridgeDetailsToggle.textContent = hidden ? "Show details" : "Hide details";
+  bridgeDetailsLabel.textContent = hidden ? "Show Details" : "Hide Details";
+  bridgeDetailsToggle.setAttribute("aria-expanded", hidden ? "false" : "true");
 });
 
 claudeLoginBtn.addEventListener("click", () => {
@@ -1538,12 +1831,10 @@ settingsSave.addEventListener("click", saveSettings);
 
 streamerInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") saveSettings();
-  if (event.key === "Escape") hideSettings();
 });
+streamerInput.addEventListener("input", () => settingsError.classList.add("hidden"));
 
-settings.addEventListener("click", (event) => {
-  if (event.target === settings) hideSettings();
-});
+railEmptyAdd.addEventListener("click", () => void api.add());
 
 prevButton.addEventListener("click", () => void api.step(-1));
 nextButton.addEventListener("click", () => void api.step(1));

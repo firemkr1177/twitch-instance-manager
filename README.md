@@ -42,13 +42,15 @@ Run anyway**.
 
 ## Using it
 
-1. Click any empty slot tile to claim it.
-2. Click **Sign in** on that slot and log into Twitch in the window that opens.
-   Each slot is a separate browser session, so you do *not* need to log out of
-   Twitch between accounts.
-3. Set the streamer in **Settings**. Every slot watches and chats in that
-   channel.
-4. Right-click a tile to remove it. Removing a slot clears its stored session.
+1. Click **Add Account**, or any empty `+` tile, to claim a slot.
+2. Click **Sign In** on the account card and log into Twitch in the window that
+   opens. Each slot is a separate browser session, so you do *not* need to log
+   out of Twitch between accounts.
+3. Click the channel at the top (`twitch.tv/…`) to set the streamer. Every slot
+   watches and chats in that channel.
+4. The account card's pencil renames a slot and its bin removes one
+   (right-clicking a tile also removes it). Removing a slot clears its stored
+   session.
 
 ### Keyboard
 

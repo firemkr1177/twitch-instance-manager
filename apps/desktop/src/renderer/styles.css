@@ -1,20 +1,88 @@
+/* Geist and Geist Mono (Vercel, SIL Open Font License 1.1, see fonts/OFL.txt),
+   bundled so the app looks the same on every PC and needs no network. */
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* --- Tokens ---------------------------------------------------------------
+   One dark surface ladder, one accent (Twitch purple), hairline borders.
+   Depth comes from the ladder, not from shadows, except on dialogs. */
+
 :root {
-  --ink-950: #0a0a0f;
-  --ink-900: #101018;
-  --ink-850: #16161f;
-  --ink-800: #1d1d28;
-  --ink-700: #2a2a38;
-  --ink-500: #6b6b80;
-  --ink-300: #a5a5b8;
+  color-scheme: dark;
+
+  --canvas: #0b0b0e;
+  --chrome: #0f0f12;      /* header and rail. Matches titleBarOverlay in main. */
+  --surface: #141418;
+  --surface-2: #18181d;
+  --surface-3: #202027;
+  --sunken: #0c0c0f;
+  --hairline: #24242b;
+  --hairline-strong: #34343d;
+
+  --ink: #f2f2f5;
+  --body: #c6c6ce;
+  --mute: #8d8d98;
+  --ash: #686873;
+
+  --accent: #9147ff;
+  --accent-press: #7a32ea;
+  --accent-text: #b48cff;
+  --accent-soft: rgba(145, 71, 255, 0.14);
+  --accent-line: rgba(145, 71, 255, 0.5);
+  --accent-ring: rgba(164, 112, 255, 0.85);
+
+  --ok: #4fd49a;
+  --warn: #f2b84b;
+  --warn-soft: rgba(242, 184, 75, 0.12);
+  --danger: #d33a40;
+  --danger-press: #bb2f35;
+  --danger-text: #ff8f93;
+  --danger-soft: rgba(255, 99, 105, 0.12);
+
+  --r-key: 4px;
+  --r-control: 8px;
+  --r-container: 12px;
+
+  --font-sans: "Geist", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --header-height: 56px;
+  --rail-width: 360px;
+  /* Must stay in sync with LAYOUT.switcherHeight in shared/types.ts. */
+  --switcher-height: 228px;
+  /* Room for the native minimise / maximise / close buttons that the window's
+     title bar overlay draws over the right end of the header. */
+  --caption-width: 138px;
+
+  /* Older names, still read by the Auto Mode panel's rules further down. */
+  --ink-950: var(--canvas);
+  --ink-900: var(--surface);
+  --ink-850: var(--surface-2);
+  --ink-800: var(--surface-3);
+  --ink-700: var(--hairline-strong);
+  --ink-500: var(--mute);
+  --ink-300: var(--body);
   --grape-400: #a970ff;
   --grape-500: #9147ff;
   --grape-600: #772ce8;
-
-  --header-height: 52px;
-  --rail-width: 360px;
-  /* Must stay in sync with LAYOUT.switcherHeight in shared/types.ts. */
-  --switcher-height: 188px;
 }
+
+/* --- Base ---------------------------------------------------------------- */
 
 * {
   box-sizing: border-box;
@@ -23,107 +91,446 @@
 }
 
 body {
-  background: var(--ink-950);
-  color: #efeff1;
-  font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
   font-size: 13px;
+  line-height: 1.4;
   height: 100vh;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+.icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: currentColor;
+}
+
+/* The renderer hides things by toggling this class, so it has to win over any
+   display rule the element otherwise has. */
+.hidden {
+  display: none !important;
 }
 
 kbd {
-  background: var(--ink-800);
-  border-radius: 3px;
-  padding: 1px 4px;
-  font: inherit;
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--r-key);
+  border: 1px solid var(--hairline-strong);
+  border-bottom-color: #1a1a20;
+  background: linear-gradient(180deg, #1d1d23, #15151a);
+  color: var(--body);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
 }
 
-/* --- Header -------------------------------------------------------------- */
+:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hairline-strong);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* --- Buttons and form controls ------------------------------------------- */
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-control);
+  color: var(--body);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+button:hover {
+  background: var(--surface-3);
+  border-color: var(--hairline-strong);
+  color: var(--ink);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Sizes and the press nudge are set per control rather than on every button,
+   so the Auto Mode panel keeps its own button metrics. */
+.chip,
+.channel-pill,
+.icon-btn,
+.btn-sm,
+.dialog .actions button,
+.rail-empty button {
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    transform 120ms ease;
+}
+
+.chip:active,
+.channel-pill:active,
+.icon-btn:active,
+.btn-sm:active,
+.dialog .actions button:active,
+.rail-empty button:active {
+  transform: translateY(1px);
+}
+
+.dialog .actions button,
+.rail-empty button {
+  height: 34px;
+  padding: 0 14px;
+}
+
+button.secondary {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+button.secondary:hover {
+  background: var(--surface-3);
+}
+
+.btn-primary,
+.actions .primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.btn-primary:hover,
+.actions .primary:hover {
+  background: var(--accent-press);
+  border-color: var(--accent-press);
+  color: #fff;
+}
+
+.btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 600;
+}
+
+.btn-danger:hover {
+  background: var(--danger-press);
+  border-color: var(--danger-press);
+  color: #fff;
+}
+
+.btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.btn-sm .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--mute);
+}
+
+.icon-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.icon-btn:hover {
+  background: var(--surface-3);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.icon-btn.danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+input[type="text"],
+input[type="number"],
+input[type="password"],
+select {
+  height: 32px;
+  padding: 0 10px;
+  background: var(--sunken);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-control);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+select {
+  background-color: var(--sunken);
+  color: var(--ink);
+}
+
+input[type="text"]:focus-visible,
+input[type="number"]:focus-visible,
+input[type="password"]:focus-visible,
+select:focus-visible {
+  outline: none;
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+input::placeholder {
+  color: var(--ash);
+}
+
+.field {
+  display: block;
+  margin-bottom: 16px;
+}
+
+.field .label {
+  display: block;
+  color: var(--body);
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+
+.field .help {
+  display: block;
+  color: var(--mute);
+  font-size: 11.5px;
+  line-height: 1.5;
+  margin-top: 8px;
+}
+
+.prefix {
+  color: var(--mute);
+}
+
+.error {
+  background: var(--danger-soft);
+  border-radius: var(--r-control);
+  color: var(--danger-text);
+  font-size: 12px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+}
+
+.error.hidden {
+  display: none;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--hairline);
+  margin: 20px 0;
+}
+
+h3 {
+  margin: 0 0 4px 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* --- Header ---------------------------------------------------------------
+   Doubles as the window's title bar: empty space drags the window, and every
+   control opts out so it can still be clicked. */
 
 #header {
+  position: relative;
   height: var(--header-height);
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 0 14px;
-  background: var(--ink-900);
-  border-bottom: 1px solid var(--ink-800);
+  gap: 12px;
+  padding: 0 calc(var(--caption-width) + 12px) 0 16px;
+  background: var(--chrome);
+  border-bottom: 1px solid var(--hairline);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+#header button,
+#header input,
+#header select,
+#header label,
+.auto-mode-group,
+.popover {
+  -webkit-app-region: no-drag;
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-control);
+  background: var(--accent);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.brand-mark .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.brand-name {
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   white-space: nowrap;
 }
 
-.prefix {
-  color: var(--ink-500);
-  font-size: 12px;
+.header-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--hairline-strong);
+  flex: none;
 }
 
-/* Channel is a button, not a bare input: it reads as the current target and
-   as the way to change it. */
+/* The channel is a button, not a bare input: it reads as the current target
+   and as the way to change it. */
 .channel-pill {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background: var(--ink-850);
-  border: 1px solid var(--ink-700);
-  border-radius: 999px;
-  padding: 5px 12px 5px 10px;
-  cursor: pointer;
+  gap: 8px;
+  height: 34px;
+  max-width: 300px;
+  padding: 0 10px 0 9px;
+  background: var(--surface);
+  color: var(--mute);
+  font-size: 13px;
+  font-weight: 400;
 }
 
-.channel-pill:hover {
-  border-color: var(--grape-500);
-}
-
-.channel-pill .dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--grape-500);
-  flex-shrink: 0;
+.channel-pill .channel-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #channel-name {
+  color: var(--ink);
   font-weight: 600;
-  color: #efeff1;
 }
 
-.channel-pill .gear {
-  color: var(--ink-500);
-  font-size: 11px;
-  border-left: 1px solid var(--ink-700);
-  padding-left: 8px;
+#channel-name.unset {
+  color: var(--body);
+  font-weight: 500;
+}
+
+.channel-pill:has(#channel-name.unset) .prefix {
+  display: none;
+}
+
+.channel-pill .edit {
+  width: 13px;
+  height: 13px;
   margin-left: 2px;
+  opacity: 0.55;
+  transition: opacity 120ms ease;
 }
 
-button {
-  background: var(--ink-800);
-  border: 1px solid var(--ink-700);
-  border-radius: 6px;
-  color: var(--ink-300);
-  cursor: pointer;
-  font: inherit;
-  padding: 6px 10px;
-}
-
-button:hover {
-  border-color: var(--grape-500);
-  color: #fff;
+.channel-pill:hover .edit {
+  opacity: 1;
 }
 
 .hint {
   margin-left: auto;
-  color: var(--ink-500);
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  color: var(--mute);
+  font-size: 11.5px;
   white-space: nowrap;
 }
 
-/* --- Switcher rail ------------------------------------------------------- */
+.hint-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hint-item > span:last-child {
+  margin-left: 4px;
+}
+
+.hint-to {
+  color: var(--ash);
+  font-size: 11px;
+}
+
+@media (max-width: 1280px) {
+  .hint {
+    display: none;
+  }
+}
+
+/* --- Account rail -------------------------------------------------------- */
 
 #switcher {
   position: fixed;
@@ -131,128 +538,492 @@ button:hover {
   right: 0;
   width: var(--rail-width);
   height: var(--switcher-height);
-  background: var(--ink-900);
-  border-left: 1px solid var(--ink-800);
-  border-bottom: 1px solid var(--ink-800);
-  padding: 8px;
+  background: var(--chrome);
+  border-left: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+  padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.active-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.step {
-  width: 30px;
-  height: 34px;
-  flex-shrink: 0;
-}
-
-.active {
-  flex: 1;
-  min-width: 0;
-  height: 34px;
+.rail-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 10px;
-  border-radius: 6px;
-  background: rgba(145, 71, 255, 0.12);
-  box-shadow: inset 0 0 0 1px rgba(145, 71, 255, 0.4);
+  height: 24px;
 }
 
-.active .slot {
-  background: var(--grape-500);
-  border-radius: 3px;
-  color: #fff;
+.rail-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.rail-count {
+  font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 700;
-  padding: 1px 6px;
-  flex-shrink: 0;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
 }
 
-.active .name {
+.rail-nav {
+  margin-left: auto;
+  display: flex;
+  gap: 2px;
+}
+
+.rail-nav .icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.rail-nav .icon-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+/* The selected account, with everything you can do to it in one place. */
+.active-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 6px 0 8px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-container);
+  flex: none;
+}
+
+.active-empty {
+  color: var(--mute);
+  padding-left: 4px;
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-control);
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent);
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  flex: none;
+}
+
+.active-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.active-name {
+  color: var(--ink);
+  font-size: 13px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: default;
 }
 
-.active .state {
-  margin-left: auto;
-  font-size: 11px;
-  flex-shrink: 0;
-}
-
-.state.out {
-  color: #fbbf24;
-}
-
-.state.in {
-  color: var(--ink-500);
-}
-
-.empty {
-  color: var(--ink-500);
-}
-
-.rail-meta {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--ink-500);
-  font-size: 10px;
-}
-
-.rail-meta .tip {
-  opacity: 0.75;
-  text-align: right;
-}
-
-/* Fixed 4-column grid: all 12 slots are visible at once, so the capacity is
-   obvious without clicking anything. */
-.chips {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 4px;
-  overflow-y: auto;
-}
-
-.chip {
+.active-sub {
   display: flex;
   align-items: center;
   gap: 5px;
-  border-radius: 6px;
-  padding: 4px 7px;
-  font-size: 11px;
-  background: var(--ink-850);
-  border: 1px solid transparent;
-  color: var(--ink-300);
+  color: var(--mute);
+  font-size: 11.5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
-.chip:hover {
-  background: var(--ink-800);
-  color: #fff;
+.active-sub .login {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.chip.active {
-  background: var(--grape-500);
-  border-color: var(--grape-500);
-  color: #fff;
+.active-sub.warn {
+  color: var(--warn);
+}
+
+.active-sub .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.active-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.active-actions .btn-sm {
+  margin-right: 2px;
+}
+
+/* All 12 slots are always visible, so the capacity is obvious without
+   clicking anything. Three across, laid out like a keypad: 1 2 3 / 4 5 6 /
+   7 8 9 / 0 - =, which is also the order of their Alt shortcuts. */
+.chips {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 26px;
+  gap: 4px;
+}
+
+.chip {
+  justify-content: flex-start;
+  gap: 6px;
+  height: 26px;
+  min-width: 0;
+  padding: 0 7px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  color: var(--body);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .chip .key {
-  font-weight: 500;
-  gap: 8px;
+  flex: none;
+  min-width: 8px;
+  color: var(--ash);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: center;
 }
+
+.chip .name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.chip .warn {
+  width: 12px;
+  height: 12px;
+  color: var(--warn);
+}
+
+.chip:hover {
+  background: var(--surface-3);
+  border-color: var(--hairline-strong);
+  color: var(--ink);
+}
+
+.chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--ink);
+}
+
+.chip.active .key {
+  color: var(--accent-text);
+}
+
+/* Empty slot: visible, but clearly unclaimed. */
+.chip.empty-slot {
+  justify-content: center;
+  gap: 4px;
+  background: transparent;
+  border: 1px dashed var(--hairline);
+  color: var(--ash);
+}
+
+.chip.empty-slot .icon {
+  width: 11px;
+  height: 11px;
+}
+
+.chip.empty-slot:hover {
+  border-style: solid;
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.chip.empty-slot:hover .key {
+  color: var(--accent-text);
+}
+
+/* --- Empty chat column --------------------------------------------------- */
+
+.rail-empty {
+  position: fixed;
+  top: calc(var(--header-height) + var(--switcher-height));
+  right: 0;
+  bottom: 0;
+  width: var(--rail-width);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 36px 64px;
+  text-align: center;
+  background: var(--canvas);
+  border-left: 1px solid var(--hairline);
+}
+
+.rail-empty.hidden {
+  display: none;
+}
+
+/* The settings panels raise this whole page above the stream and chat; an
+   empty-state card floating in the middle of that would read as part of it. */
+body:has(#auto-mode-settings-popover:not(.hidden)) .rail-empty {
+  display: none;
+}
+
+.rail-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 4px;
+  border-radius: var(--r-container);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+  color: var(--accent-text);
+}
+
+.rail-empty-icon .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.rail-empty h2 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.rail-empty p {
+  max-width: 34ch;
+  color: var(--mute);
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.rail-empty button {
+  margin-top: 8px;
+}
+
+.rail-empty button.hidden {
+  display: none;
+}
+
+/* --- Dialogs -------------------------------------------------------------- */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 5, 7, 0.74);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 100;
+  overscroll-behavior: contain;
+}
+
+.overlay.hidden {
+  display: none;
+}
+
+.dialog {
+  width: 440px;
+  max-width: calc(100vw - 32px);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-container);
+  padding: 20px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.dialog-sm {
+  width: 400px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .overlay:not(.hidden) {
+    animation: overlay-in 140ms ease-out;
+  }
+
+  .overlay:not(.hidden) .dialog {
+    animation: dialog-in 180ms var(--ease-out);
+  }
+}
+
+@keyframes overlay-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+}
+
+.dialog-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.dialog-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-control);
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--hairline-strong);
+  color: var(--body);
+  flex: none;
+}
+
+.dialog-icon.danger {
+  background: var(--danger-soft);
+  box-shadow: inset 0 0 0 1px rgba(255, 99, 105, 0.28);
+  color: var(--danger-text);
+}
+
+.dialog-icon.warn {
+  background: var(--warn-soft);
+  box-shadow: inset 0 0 0 1px rgba(242, 184, 75, 0.28);
+  color: var(--warn);
+}
+
+.dialog h2 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  padding-top: 1px;
+}
+
+.dialog-sub {
+  margin-top: 3px;
+  color: var(--mute);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.dialog .actions {
+  margin-top: 20px;
+}
+
+.dialog-sm .actions {
+  margin-top: 4px;
+}
+
+.input-group {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  height: 38px;
+  padding: 0 12px;
+  background: var(--sunken);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-control);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.input-group:focus-within {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.input-group input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.input-group input[type="text"]:focus-visible {
+  box-shadow: none;
+}
+
+.form-error {
+  margin-top: -4px;
+  padding: 8px 10px;
+  border-radius: var(--r-control);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+.form-error.hidden {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  input,
+  select,
+  .chip,
+  .channel-pill,
+  .icon-btn,
+  .btn-sm,
+  .channel-pill .edit {
+    transition: none;
+  }
+
+  .chip:active,
+  .channel-pill:active,
+  .icon-btn:active,
+  .btn-sm:active,
+  .dialog .actions button:active,
+  .rail-empty button:active {
+    transform: none;
+  }
+}
+
+/* --- Auto Mode -------------------------------------------------------------
+   The header toggle, and the settings panel that hangs off it.
+
+   Shapes, documented so they stay consistent: status pills are full-round,
+   every control (button, input, segmented control) is --r-control, every
+   container (panel, card) is --r-container. One accent, used only to mark
+   the selected option and the primary action. Depth comes from the surface
+   ladder; the only shadow is the panel's own, the same as the dialogs. */
 
 .auto-mode-group {
   position: relative;
+  /* Full header height, so the panel's top: 100% is the header's bottom edge. */
+  align-self: stretch;
+  display: flex;
+  align-items: center;
 }
 
 .auto-mode-toggle {
@@ -288,325 +1059,6 @@ button:hover {
   color: #fff;
 }
 
-.popover {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  margin-top: 8px;
-  background: var(--ink-900);
-  border: 1px solid var(--ink-700);
-  border-radius: 8px;
-  padding: 16px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
-  z-index: 200;
-  width: 320px;
-}
-
-.popover.hidden, .gear-btn.hidden {
-  display: none !important;
-}
-
-.chip .warn {
-  color: #fbbf24;
-}
-
-.chip .name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Empty slot: visible but clearly unclaimed. */
-.chip.empty-slot {
-  border: 1px dashed var(--ink-700);
-  background: transparent;
-  color: var(--ink-500);
-  justify-content: center;
-}
-
-.chip.empty-slot:hover {
-  border-color: var(--grape-500);
-  border-style: solid;
-  color: var(--grape-400);
-}
-
-/* --- Settings overlay ---------------------------------------------------- */
-
-.overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.6);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-}
-
-.overlay.hidden {
-  display: none;
-}
-
-.dialog {
-  width: 420px;
-  max-width: calc(100vw - 32px);
-  background: var(--ink-900);
-  border: 1px solid var(--ink-700);
-  border-radius: 12px;
-  padding: 20px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
-}
-
-.dialog h2 {
-  font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 16px;
-}
-
-.field {
-  display: block;
-  margin-bottom: 16px;
-}
-
-.field .label {
-  display: block;
-  color: var(--ink-500);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  margin-bottom: 6px;
-}
-
-.input-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  background: var(--ink-850);
-  border: 1px solid var(--ink-700);
-  border-radius: 6px;
-  padding: 0 10px;
-}
-
-.input-row:focus-within {
-  border-color: var(--grape-500);
-}
-
-.input-row input {
-  flex: 1;
-  min-width: 0;
-  background: transparent;
-  border: none;
-  color: inherit;
-  font: inherit;
-  outline: none;
-  padding: 9px 0;
-}
-
-.field .help {
-  display: block;
-  color: var(--ink-500);
-  font-size: 11px;
-  line-height: 1.5;
-  margin-top: 7px;
-}
-
-#settings-error {
-  margin-top: 16px;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
-  padding: 8px 12px;
-  border-radius: 6px;
-  font-size: 13px;
-}
-
-hr {
-  border: 0;
-  border-top: 1px solid var(--ink-700);
-  margin: 20px 0;
-}
-
-h3 {
-  margin: 0 0 4px 0;
-  font-size: 14px;
-  color: #efeff1;
-}
-
-button.secondary {
-  background: var(--ink-850);
-  color: #efeff1;
-}
-
-button.secondary:hover {
-  background: var(--ink-800);
-}
-
-.error {
-  background: rgba(239, 68, 68, 0.12);
-  border-radius: 6px;
-  color: #fca5a5;
-  font-size: 12px;
-  margin-bottom: 14px;
-  padding: 8px 10px;
-}
-
-.error.hidden {
-  display: none;
-}
-
-.actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-}
-
-.actions .primary {
-  background: var(--grape-500);
-  border-color: var(--grape-500);
-  color: #fff;
-  font-weight: 600;
-}
-
-.actions .primary:hover {
-  background: var(--grape-600);
-}
-
-/* --- Auto Mode popover ---------------------------------------------------- */
-
-.popover {
-  /* The panel now carries the Claude status block, so it can outgrow the
-     window. Cap it and scroll rather than clipping off the Save button. */
-  max-height: calc(100vh - var(--header-height) - 24px);
-  overflow-y: auto;
-}
-
-.popover-help {
-  color: var(--ink-500);
-  font-size: 11px;
-  margin-bottom: 12px;
-}
-
-.popover-field {
-  margin-top: 14px;
-}
-
-.popover-field input {
-  width: 88px;
-}
-
-#chatter-live {
-  color: var(--grape-400);
-}
-
-.claude-panel {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--ink-700);
-}
-
-.claude-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.claude-state {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--ink-800);
-  color: var(--ink-300);
-}
-
-.claude-state.ok {
-  background: rgba(0, 173, 92, 0.16);
-  color: #3fd48b;
-}
-
-.claude-state.bad {
-  background: rgba(255, 82, 82, 0.14);
-  color: #ff7676;
-}
-
-.claude-account {
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--ink-300);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.usage {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 12px;
-  margin: 10px 0 6px;
-}
-
-.usage > div {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  background: var(--ink-850);
-  border: 1px solid var(--ink-700);
-  border-radius: 6px;
-  padding: 5px 8px;
-}
-
-.usage dt {
-  color: var(--ink-500);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.usage dd {
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.claude-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 12px;
-}
-
-.claude-buttons button {
-  font-size: 11px;
-  padding: 5px 10px;
-}
-
-.claude-buttons button.hidden {
-  display: none;
-}
-
-.bot-panel {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--ink-700);
-}
-
-.bot-hold {
-  margin-top: 6px;
-  font-size: 11px;
-  color: #fbbf24;
-}
-
-.bot-last {
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--ink-300);
-}
-
-.bot-last b {
-  color: #efeff1;
-  font-weight: 500;
-}
-
 .auto-warn {
   margin-left: 4px;
   width: 15px;
@@ -622,96 +1074,535 @@ button.secondary:hover {
   flex: none;
 }
 
-.auto-warn.hidden {
-  display: none !important;
-}
+/* --- Auto Mode panel ------------------------------------------------------
+   A fixed-height column: head, scrolling body, foot. Lines up with the
+   history panel beside it (both start 10px under the header and stop 10px
+   above the window's bottom edge). */
 
-.bot-feed {
-  margin-top: 6px;
+.popover {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin-top: 10px;
+  width: 400px;
+  max-height: calc(100vh - var(--header-height) - 20px);
   display: flex;
   flex-direction: column;
-  gap: 3px;
-}
-
-.bot-feed.hidden {
-  display: none !important;
-}
-
-.bot-feed div {
-  font-size: 11px;
-  color: var(--ink-300);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-container);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 24px 64px rgba(0, 0, 0, 0.55);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  z-index: 200;
 }
 
-.bot-feed b {
-  display: inline-block;
-  min-width: 14px;
-  color: var(--grape-400);
+@media (prefers-reduced-motion: no-preference) {
+  .popover:not(.hidden) {
+    animation: dialog-in 160ms var(--ease-out);
+  }
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 46px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+
+.panel-head h3 {
+  flex: 1;
+  margin: 0;
+  font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
-/* --- Claude provider selector and local bridge --------------------------- */
-
-.provider-toggle {
-  display: flex;
-  gap: 6px;
-  margin: 6px 0 4px;
-}
-
-.provider-toggle button {
+.panel-body {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 16px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--hairline-strong) transparent;
 }
 
-/* The selected provider has to be unmistakable: picking the wrong backend and
-   not noticing is the failure mode this whole panel exists to avoid. */
-.provider-toggle button.active {
-  background: #6f47ff;
-  border-color: #6f47ff;
-  color: #fff;
+.panel-section {
+  padding: 14px 0 16px;
+  border-top: 1px solid var(--hairline);
 }
 
-.claude-panel .row {
+.panel-section:first-child {
+  border-top: 0;
+}
+
+.section-head {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-top: 8px;
+  min-height: 20px;
+  margin-bottom: 10px;
 }
 
-.claude-panel .row .field {
+.section-head h4 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.panel-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 16px;
+  border-top: 1px solid var(--hairline);
+  background: var(--surface);
+  flex: none;
+}
+
+.panel-foot .help {
   flex: 1;
+  margin: 0;
+}
+
+.panel-foot .btn-primary {
+  height: 30px;
+  padding: 0 14px;
+}
+
+/* The panel's own text sizes. Help copy is one step down and muted; it
+   explains, it never competes with a value. */
+.popover .help {
+  display: block;
+  margin: 8px 0 0;
+  color: var(--mute);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.popover .label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--body);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.popover .field {
+  display: block;
+  margin: 14px 0 0;
+}
+
+.popover .field .help {
+  margin-top: 6px;
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.field-row .field {
+  margin: 0;
   min-width: 0;
 }
 
-.claude-panel .field > span {
-  display: block;
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #8b8b9b;
-  margin-bottom: 3px;
+.field-row .field input {
+  width: 100%;
 }
 
-.claude-panel .field input {
-  width: 100%;
-  box-sizing: border-box;
+.field-inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.popover input[type="number"] {
+  width: 68px;
+}
+
+.range-pair {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.range-to,
+.range-unit {
+  color: var(--mute);
+  font-size: 12px;
+}
+
+/* Live reading beside the "people required" field: the number that decides
+   whether anything gets posted, next to the bar it has to clear. */
+.live {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mute);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.live.ok {
+  color: var(--ok);
+}
+
+.live.warn {
+  color: var(--warn);
+}
+
+/* Segmented control. The selected segment uses the same accent treatment as a
+   selected account tile, so "selected" looks the same everywhere. */
+.seg {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--sunken);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-control);
+}
+
+.seg button {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--mute);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.seg button:hover {
+  background: var(--surface-2);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.seg button.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+}
+
+/* Status pill: one semantic dot, the colour says which. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 8px 0 7px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--body);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+
+.pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.pill.ok {
+  background: rgba(79, 212, 154, 0.12);
+  color: var(--ok);
+}
+
+.pill.bad {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* Posting status. The hold reason is the headline when there is one. */
+.status-hold {
+  margin: 0 0 10px;
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.status-summary {
+  margin: 10px 0 0;
+  color: var(--mute);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: default;
+}
+
+/* Key / value rows: label column, value takes the rest. No rule between rows;
+   the alignment does the separating. Two lists in a row get one divider. */
+.kv {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+}
+
+.kv + .kv {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.kv-row {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+}
+
+.kv dt {
+  color: var(--mute);
+  font-size: 12px;
+}
+
+.kv dd {
+  margin: 0;
+  color: var(--body);
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.kv dd.mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+/* The glanceable numbers for a provider: two columns, label over value. */
+.facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin: 12px 0 0;
+}
+
+.facts > div {
+  min-width: 0;
+}
+
+.facts dt {
+  margin-bottom: 2px;
+  color: var(--mute);
+  font-size: 11.5px;
+}
+
+.facts dd {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.facts dd.ok {
+  color: var(--ok);
+}
+
+.facts dd.bad {
+  color: var(--danger-text);
+}
+
+.facts dd.warn {
+  color: var(--warn);
+}
+
+/* The selected provider's card. One step up the ladder from the panel. */
+.card {
+  margin-top: 12px;
+  padding: 12px 14px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-container);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.card-detail {
+  margin: 6px 0 0;
+  color: var(--body);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.popover .error {
+  margin: 10px 0 0;
+}
+
+.details {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--mute);
+}
+
+.btn-ghost:hover {
+  background: var(--surface-3);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+/* The disclosure toggle keeps to the right of its row, wrapped or not. */
+.btn-row .btn-sm[aria-expanded] {
+  margin-left: auto;
+}
+
+.btn-sm .caret {
+  width: 12px;
+  height: 12px;
+  transition: transform 120ms ease;
+}
+
+.btn-sm[aria-expanded="true"] .caret {
+  transform: rotate(180deg);
+}
+
+/* Native disclosure, with the sprite's caret instead of the default marker. */
+.disclosure {
+  margin-top: 14px;
+}
+
+.disclosure summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  list-style: none;
+  color: var(--mute);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure summary:hover {
+  color: var(--ink);
+}
+
+.disclosure summary .icon {
+  width: 12px;
+  height: 12px;
+  transition: transform 120ms ease;
+}
+
+.disclosure[open] summary .icon {
+  transform: rotate(180deg);
+}
+
+.disclosure .help {
+  margin-top: 6px;
 }
 
 .check {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: #c8c8d4;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--body);
+  font-size: 12.5px;
+  cursor: pointer;
 }
 
 .check input {
+  width: 15px;
+  height: 15px;
   margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
-.claude-state.warn {
-  color: #e4b656;
+/* The last few lines our accounts posted. */
+.bot-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 8px;
+}
+
+.bot-feed div {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  color: var(--body);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bot-feed b {
+  flex: none;
+  min-width: 14px;
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-sm .caret,
+  .disclosure summary .icon {
+    transition: none;
+  }
 }
 
 /* --- Auto Mode history ----------------------------------------------------
@@ -729,10 +1620,12 @@ button.secondary:hover {
   width: 340px;
   display: flex;
   flex-direction: column;
-  background: var(--ink-900);
-  border: 1px solid var(--ink-700);
-  border-radius: 8px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-container);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 24px 64px rgba(0, 0, 0, 0.55);
   /* Under the settings popover: on a narrow window the two can meet, and the
      panel being read and typed into is the one that must win. */
   z-index: 150;
