@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MemoryStore } from "./store.ts";
+import { MemoryStore, hashPairs } from "./store.ts";
 import { LIMITS, type ReviewItem } from "./types.ts";
 
 const item = (id: string, expiresAt: number): ReviewItem => ({
@@ -41,4 +41,11 @@ test("reviewers drop off after the online window", async () => {
   await s.beat("sam", 0);
   assert.deepEqual(await s.reviewers(LIMITS.onlineMs), ["sam"]);
   assert.deepEqual(await s.reviewers(LIMITS.onlineMs + 1), []);
+});
+
+test("hash replies read the same in either shape", () => {
+  const flat = ["a", '{"x":1}', "b", '{"x":2}'];
+  assert.deepEqual(hashPairs(flat), [["a", '{"x":1}'], ["b", '{"x":2}']]);
+  assert.deepEqual(hashPairs({ a: '{"x":1}' }), [["a", '{"x":1}']]);
+  assert.deepEqual(hashPairs(null), []);
 });

@@ -47,6 +47,21 @@ function logEntry(item: ReviewItem, decision: Decision): LogEntry {
   return { id: item.id, login: item.login, action: decision.action, original: item.text, text: decision.text, by: decision.by, at: decision.at };
 }
 
+/**
+ * HGETALL's answer as [field, value] pairs. With automatic parsing off the
+ * client hands back Redis's flat [field, value, field, value] list instead of
+ * an object; accept either.
+ */
+export function hashPairs(raw: unknown): [string, string][] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    const out: [string, string][] = [];
+    for (let i = 0; i + 1 < raw.length; i += 2) out.push([String(raw[i]), String(raw[i + 1])]);
+    return out;
+  }
+  return Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]);
+}
+
 class RedisStore implements Store {
   // JSON is handled here, not by the client: its automatic parsing turns a
   // reviewer called "007" into the number 7.
@@ -111,12 +126,10 @@ class RedisStore implements Store {
   }
 
   async takeDecisions(): Promise<Decision[]> {
-    const all = await this.r.hgetall<Record<string, string>>(K.decisions);
-    if (!all) return [];
-    const ids = Object.keys(all);
-    if (ids.length === 0) return [];
-    await this.r.hdel(K.decisions, ...ids);
-    return ids.map((id) => JSON.parse(all[id]) as Decision);
+    const pairs = hashPairs(await this.r.hgetall(K.decisions));
+    if (pairs.length === 0) return [];
+    await this.r.hdel(K.decisions, ...pairs.map(([id]) => id));
+    return pairs.map(([, value]) => JSON.parse(value) as Decision);
   }
 
   async log(): Promise<LogEntry[]> {
