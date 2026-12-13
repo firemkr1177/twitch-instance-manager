@@ -1,0 +1,29 @@
+{
+  "name": "tim-review",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Chat review: approve, edit or reject Auto Mode messages before they post",
+  "scripts": {
+    "dev": "next dev -p 3100",
+    "build": "next build",
+    "start": "next start -p 3100",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test lib/store.test.ts"
+  },
+  "dependencies": {
+    "@upstash/redis": "^1.41.1",
+    "next": "^16.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

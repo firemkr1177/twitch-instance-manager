@@ -13,3 +13,9 @@ apps/desktop/release/
 
 # Replay harness scratch (the electron stub's userData dir)
 apps/desktop/scripts/lib/__no_such_userdata__/
+
+# Chat review page (Next.js on Vercel)
+apps/review/.next/
+apps/review/.vercel/
+apps/review/next-env.d.ts
+.env*.local

@@ -129,6 +129,7 @@ function idleBotStatus(): BotStatus {
     holdReason: null,
     stream: null,
     realised: null,
+    review: null,
   };
 }
 
@@ -204,6 +205,12 @@ async function buildState(): Promise<AppState> {
     maxInterval: store.maxInterval,
     minChatters: store.minChatters,
     cadenceMode: store.cadenceMode,
+    review: {
+      enabled: store.reviewFirst,
+      url: store.reviewUrl,
+      keySet: store.reviewKey !== "",
+      waitSeconds: store.reviewWaitSeconds,
+    },
     claude: claudeManager?.getStatus() ?? offlineClaudeStatus(store.claudeUsage),
     bot: botManager?.getStatus() ?? idleBotStatus(),
     provider: {
@@ -556,6 +563,25 @@ ipcMain.handle("automode:cadence", async (_event, mode: string) => {
   store.setCadenceMode(next);
   botManager?.setCadenceMode(next);
   await pushState();
+});
+
+/** Review first: messages wait on the Chat review page until someone approves them. */
+ipcMain.handle("review:enabled", async (_event, enabled: boolean) => {
+  store.setReviewFirst(enabled === true);
+  botManager?.refresh();
+  await pushState();
+});
+
+/** Saves the review page settings. `key` null keeps the stored one. False when the address is unusable. */
+ipcMain.handle("review:config", async (_event, url: string, key: string | null, waitSeconds: number) => {
+  const ok = store.setReviewConfig(
+    typeof url === "string" ? url : "",
+    typeof key === "string" && key.trim() !== "" ? key : null,
+    Number(waitSeconds),
+  );
+  botManager?.refresh();
+  await pushState();
+  return ok;
 });
 
 ipcMain.handle("claude:login", async () => {

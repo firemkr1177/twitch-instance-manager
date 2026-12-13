@@ -31,6 +31,18 @@ interface ClaudeStatus {
   usage: ClaudeUsage;
 }
 
+interface ReviewStatus {
+  configured: boolean;
+  connected: boolean;
+  reviewers: string[];
+  waiting: number;
+  ready: number;
+  approved: number;
+  rejected: number;
+  edited: number;
+  lastError: string | null;
+}
+
 interface BotStatus {
   running: boolean;
   activeChatters: number;
@@ -144,6 +156,7 @@ interface BotStatus {
     emotes: number;
     recording: string | null;
   } | null;
+  review: ReviewStatus | null;
   realised: {
     window: RealisedDistribution;
     session: RealisedDistribution;
@@ -288,6 +301,7 @@ interface AppState {
   maxInterval: number;
   minChatters: number;
   cadenceMode: "adaptive" | "strict";
+  review: { enabled: boolean; url: string; keySet: boolean; waitSeconds: number };
   claude: ClaudeStatus;
   bot: BotStatus;
   provider: {
@@ -342,6 +356,8 @@ interface Api {
   setAutoModeIntervals(min: number, max: number): Promise<void>;
   setMinChatters(value: number): Promise<void>;
   setCadenceMode(mode: "adaptive" | "strict"): Promise<void>;
+  setReviewFirst(enabled: boolean): Promise<void>;
+  setReviewConfig(url: string, key: string | null, waitSeconds: number): Promise<boolean>;
   loginClaude(): Promise<ClaudeStatus | null>;
   verifyClaude(): Promise<ClaudeStatus | null>;
   logoutClaude(): Promise<ClaudeStatus | null>;
@@ -419,6 +435,16 @@ const maxInterval = document.getElementById("max-interval") as HTMLInputElement;
 const minChatters = document.getElementById("min-chatters") as HTMLInputElement;
 const chatterLive = document.getElementById("chatter-live") as HTMLSpanElement;
 const autoWarn = document.getElementById("auto-warn") as HTMLSpanElement;
+const reviewToggle = document.getElementById("review-first-checkbox") as HTMLInputElement;
+const reviewOnline = document.getElementById("review-online") as HTMLSpanElement;
+const reviewOnlineText = document.getElementById("review-online-text") as HTMLSpanElement;
+const reviewState = document.getElementById("review-state") as HTMLSpanElement;
+const reviewStatusLine = document.getElementById("review-status") as HTMLParagraphElement;
+const reviewUrlInput = document.getElementById("review-url") as HTMLInputElement;
+const reviewKeyInput = document.getElementById("review-key") as HTMLInputElement;
+const reviewKeyHelp = document.getElementById("review-key-help") as HTMLParagraphElement;
+const reviewWaitInput = document.getElementById("review-wait") as HTMLInputElement;
+const reviewError = document.getElementById("review-error") as HTMLParagraphElement;
 const botState = document.getElementById("bot-state") as HTMLSpanElement;
 const botHold = document.getElementById("bot-hold") as HTMLParagraphElement;
 const botLast = document.getElementById("bot-last") as HTMLParagraphElement;
@@ -773,12 +799,83 @@ function render(state: AppState): void {
     if (!autoModeSettingsPopover.classList.contains("hidden")) closeAutoSettings();
   }
   
+  if (reviewToggle.checked !== state.review.enabled) reviewToggle.checked = state.review.enabled;
+  renderReview(state);
   renderClaude(state.claude);
   renderBot(state.bot);
   renderHistoryUsage(state);
   renderProvider(state);
   renderRail(state);
 }
+
+// --- Review first ----------------------------------------------------------
+
+/**
+ * The header reading says whether anyone can approve right now; the panel
+ * section says the rest. Nothing is shown while Review first is off.
+ */
+function renderReview(state: AppState): void {
+  const review = state.review;
+  const live = state.bot.review;
+  const configured = review.url !== "" && review.keySet;
+  reviewOnline.classList.toggle("hidden", !review.enabled);
+  reviewOnline.classList.remove("ok", "bad", "warn");
+  let text = "";
+  let title = "";
+  if (!configured) {
+    reviewOnline.classList.add("warn");
+    text = "Set up";
+    title = "Add the review page address and desktop key in Auto Mode settings.";
+  } else if (!live) {
+    text = "Ready";
+    title = "Messages will wait for approval once Auto Mode is on.";
+  } else if (!live.connected) {
+    reviewOnline.classList.add("bad");
+    text = "Offline";
+    title = "Can't reach the review page" + (live.lastError ? ": " + live.lastError : ".");
+  } else if (live.reviewers.length === 0) {
+    reviewOnline.classList.add("warn");
+    text = "0 online";
+    title = "Nobody has the review page open, so nothing is being written.";
+  } else {
+    reviewOnline.classList.add("ok");
+    text = live.reviewers.length + " online";
+    title = "Reviewing: " + live.reviewers.join(", ");
+  }
+  reviewOnlineText.textContent = text;
+  reviewOnline.title = title;
+  reviewOnline.setAttribute("aria-label", "Review first: " + title);
+
+  reviewState.classList.remove("ok", "bad", "warn");
+  if (!review.enabled) {
+    reviewState.textContent = "Off";
+  } else if (!configured) {
+    reviewState.textContent = "Needs setup";
+    reviewState.classList.add("warn");
+  } else if (live && !live.connected) {
+    reviewState.textContent = "Offline";
+    reviewState.classList.add("bad");
+  } else {
+    reviewState.textContent = "On";
+    reviewState.classList.add("ok");
+  }
+
+  reviewStatusLine.classList.toggle("hidden", !live);
+  if (live) {
+    const who = live.reviewers.length === 0 ? "Nobody is reviewing" : "Reviewing: " + live.reviewers.join(", ");
+    reviewStatusLine.textContent =
+      who + ". " + live.waiting + " waiting, " + live.ready + " approved and queued. This session: " +
+      live.approved + " approved, " + live.rejected + " rejected, " + live.edited + " edited.";
+  }
+  reviewKeyInput.placeholder = review.keySet ? "Saved. Paste a new one to replace it" : "Paste the desktop key";
+  reviewKeyHelp.textContent = review.keySet
+    ? "Saved on this PC. Leave blank to keep it."
+    : "The DESKTOP_KEY set on the review page in Vercel.";
+}
+
+reviewToggle.addEventListener("change", () => {
+  void api.setReviewFirst(reviewToggle.checked);
+});
 
 // --- Claude status ---------------------------------------------------------
 
@@ -1708,6 +1805,10 @@ function openAutoSettings(): void {
   minInterval.value = current?.minInterval?.toString() ?? "10";
   maxInterval.value = current?.maxInterval?.toString() ?? "30";
   minChatters.value = current?.minChatters?.toString() ?? "1";
+  reviewUrlInput.value = current?.review.url ?? "";
+  reviewKeyInput.value = "";
+  reviewWaitInput.value = (current?.review.waitSeconds ?? 45).toString();
+  reviewError.classList.add("hidden");
   cadenceMode = current?.cadenceMode ?? "adaptive";
   renderCadenceButtons();
   renderCadenceHelp();
@@ -1745,7 +1846,18 @@ autoModeGear.addEventListener("click", () => {
   else openAutoSettings();
 });
 
-autoSettingsSaveBtn.addEventListener("click", () => {
+autoSettingsSaveBtn.addEventListener("click", async () => {
+  const wait = parseInt(reviewWaitInput.value, 10);
+  const saved = await api.setReviewConfig(reviewUrlInput.value, reviewKeyInput.value, isNaN(wait) ? 45 : wait);
+  if (!saved) {
+    // Nothing else is saved either, so the panel stays as it was typed.
+    reviewError.textContent = "That review page address isn't usable. It should start with https://";
+    reviewError.classList.remove("hidden");
+    reviewUrlInput.focus();
+    return;
+  }
+  reviewError.classList.add("hidden");
+  reviewKeyInput.value = "";
   const min = parseInt(minInterval.value, 10);
   const max = parseInt(maxInterval.value, 10);
   if (!isNaN(min) && !isNaN(max) && min > 0 && max >= min) {

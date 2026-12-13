@@ -29,6 +29,9 @@ const api = {
     ipcRenderer.invoke("automode:intervals", min, max),
   setMinChatters: (value: number) => ipcRenderer.invoke("automode:minchatters", value),
   setCadenceMode: (mode: "adaptive" | "strict") => ipcRenderer.invoke("automode:cadence", mode),
+  setReviewFirst: (enabled: boolean) => ipcRenderer.invoke("review:enabled", enabled),
+  setReviewConfig: (url: string, key: string | null, waitSeconds: number): Promise<boolean> =>
+    ipcRenderer.invoke("review:config", url, key, waitSeconds),
   loginClaude: (): Promise<ClaudeStatus | null> => ipcRenderer.invoke("claude:login"),
   verifyClaude: (): Promise<ClaudeStatus | null> => ipcRenderer.invoke("claude:verify"),
   logoutClaude: (): Promise<ClaudeStatus | null> => ipcRenderer.invoke("claude:logout"),

@@ -12,7 +12,11 @@ An Electron desktop app that runs up to twelve signed-in Twitch accounts side by
 side in one window, plus an **auto mode** that generates and posts chat messages
 as those accounts using Claude.
 
-Local only. No server, no relay, no database. One npm workspace, `apps/desktop`.
+Local first. One npm workspace, `apps/desktop`. The one hosted piece is
+optional: `apps/review`, the Chat review page on Vercel behind the **Review
+first** switch, where reviewers approve messages before they post (see
+apps/review/README.md). With Review first off nothing leaves the PC except
+Twitch and Claude traffic.
 
 ```
 apps/desktop/src/
@@ -31,6 +35,7 @@ apps/desktop/src/
     knowledge.ts   loads the curated runtime core and community notes verbatim, lexicon retrieval
     metrics.ts     realised distribution of SENT messages, tokens by kind, cost per sent message
     recorder.ts    aligned session recordings (JSONL)
+    review.ts      Review first: the link to the Chat review page (apps/review)
     claude.ts      direct provider - a hidden claude.ai session
     store.ts       config.json read/write with per-field validation
     providers/

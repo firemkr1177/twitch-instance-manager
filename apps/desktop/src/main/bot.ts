@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ChatRow, SendGate, SendResult } from "./views";
 import { Store } from "./store";
@@ -33,6 +33,7 @@ import { CandidateBuffer, type Candidate, type InvalidReason } from "./candidate
 import { buildBatchPrompt, parseBatch } from "./generation";
 import { Metrics, percentile, styleOf } from "./metrics";
 import { SessionRecorder } from "./recorder";
+import { ReviewLink, type ReviewDecision, type ReviewItem } from "./review";
 import type { BatchRequest, BatchResult } from "./providers/manager";
 import type {
   AutoModeHistory,
@@ -43,6 +44,7 @@ import type {
   CadenceStatus,
   GenerationStatus,
   RoomDiagnostics,
+  ReviewStatus,
 } from "../shared/types";
 
 /**
@@ -175,6 +177,21 @@ export const BUFFER_POLICY = {
   freshnessBudgetMs: 40_000,
 };
 
+/**
+ * Review first. Every candidate waits on the Chat review page and only an
+ * approved one reaches the send clock.
+ */
+export const REVIEW_POLICY = {
+  /** Never more than this many on the page at once (the page refuses more too). */
+  maxWaiting: 15,
+  /** Write more once fewer than this many are waiting, so reviewers always have a choice. */
+  keepReady: 4,
+  /** How often the page is asked for decisions. */
+  syncMs: 1_000,
+  /** An approved message that cannot go out within this long is dropped. */
+  approvedWindowMs: 20_000,
+};
+
 /** Session epoch policy for a persistent provider. */
 export const EPOCH_POLICY = {
   /**
@@ -249,6 +266,10 @@ export class BotManager {
   private roomTimer: NodeJS.Timeout | null = null;
   private generationTimer: NodeJS.Timeout | null = null;
   private sendTimer: NodeJS.Timeout | null = null;
+  private reviewTimer: NodeJS.Timeout | null = null;
+  /** Set while Review first is on and auto mode is running. */
+  private review: ReviewLink | null = null;
+  private reviewCounts = { approved: 0, rejected: 0, edited: 0 };
   private roomPassInFlight = false;
   private lastRoomPollAt = 0;
   private lastPrunedAt = 0;
@@ -404,16 +425,19 @@ export class BotManager {
     this.recorder.setEnabled(this.store.recordSessions ?? false);
     this.recorder.open(channel);
     this.attachTranscript();
+    this.reviewCounts = { approved: 0, rejected: 0, edited: 0 };
     if (!options.manualTicks) {
       this.scheduleRoomLoop();
       this.scheduleGenerationLoop();
       this.scheduleSendLoop();
+      if (this.reviewing()) this.startReview();
     }
     this.onHistoryChange();
   }
 
   public stop(): void {
     this.isRunning = false;
+    this.stopReview();
     for (const timer of [this.roomTimer, this.generationTimer, this.sendTimer]) {
       if (timer) clearTimeout(timer);
     }
@@ -437,7 +461,152 @@ export class BotManager {
     } else if (this.isRunning) {
       this.stop();
     }
+    if (this.isRunning && this.reviewing() !== (this.review !== null)) {
+      // Switching either way empties the buffer: unreviewed candidates must
+      // not post once Review first is on, and candidates written for review
+      // carry its long wait, which is wrong for posting directly.
+      for (const { candidate, reason, detail } of this.buffer.clear("cleared", "Review first was switched")) this.invalidated(candidate, reason, detail);
+      if (this.reviewing()) this.startReview();
+      else this.stopReview();
+    }
     this.onChange();
+  }
+
+  // --- review first ----------------------------------------------------------------------
+
+  private reviewing(): boolean {
+    return this.store.reviewFirst === true;
+  }
+
+  private reviewConfigured(): boolean {
+    return Boolean(this.store.reviewUrl) && Boolean(this.store.reviewKey);
+  }
+
+  private startReview(): void {
+    if (this.review) return;
+    this.review = new ReviewLink(() => ({ url: this.store.reviewUrl, key: this.store.reviewKey }));
+    this.scheduleReviewLoop();
+  }
+
+  private stopReview(): void {
+    if (this.reviewTimer) clearTimeout(this.reviewTimer);
+    this.reviewTimer = null;
+    const link = this.review;
+    this.review = null;
+    // Whatever is still on the page will never be posted; take it off.
+    void link?.withdrawAll();
+  }
+
+  private scheduleReviewLoop(): void {
+    if (!this.isRunning || !this.review) return;
+    this.reviewTimer = setTimeout(() => {
+      void this.reviewPass().finally(() => this.scheduleReviewLoop());
+    }, REVIEW_POLICY.syncMs);
+  }
+
+  /** Push new candidates, withdraw stale ones, apply decisions. */
+  private async reviewPass(): Promise<void> {
+    const link = this.review;
+    if (!this.isRunning || !link || !this.reviewConfigured()) return;
+    const now = Date.now();
+    this.pruneBuffer(now);
+    const waiting = this.buffer.all().filter((c) => c.review === "pending" && c.expiresAt > now);
+    const push = waiting.filter((c) => !link.has(c.id)).map((c) => this.reviewItem(c));
+    const wasConnected = link.connected;
+    const decisions = await link.sync(push, new Set(waiting.map((c) => c.id)));
+    if (link !== this.review) return;
+    for (const decision of decisions ?? []) this.applyDecision(decision);
+    if ((decisions?.length ?? 0) > 0 || wasConnected !== link.connected) this.onChange();
+  }
+
+  private reviewItem(candidate: Candidate): ReviewItem {
+    const plan = candidate.plan;
+    const anchor = plan.anchorId ? this.room.messageById(plan.anchorId) : null;
+    const meta = this.stream.metadata();
+    return {
+      id: candidate.id,
+      login: candidate.login,
+      text: candidate.text,
+      act: plan.act,
+      replyTo: plan.anchorText ? { author: anchor?.author ?? plan.targetName ?? "chat", text: plan.anchorText.slice(0, 600) } : null,
+      context: this.room.snapshotLines(6).map((line) => ({
+        author: line.author,
+        text: line.text.slice(0, 600),
+        who: line.speaker === "us" ? "ours" : line.speaker === "streamer" ? "streamer" : "viewer",
+      })),
+      title: meta.title,
+      category: meta.category,
+      createdAt: candidate.createdAt,
+      expiresAt: candidate.expiresAt,
+    };
+  }
+
+  private applyDecision(decision: ReviewDecision): void {
+    const candidate = this.buffer.all().find((c) => c.id === decision.candidateId);
+    // Invalidated while the reviewer was deciding: the room moved on first.
+    if (!candidate || candidate.review !== "pending") return;
+    if (decision.action === "reject") {
+      this.buffer.remove(candidate.id);
+      this.reviewCounts.rejected += 1;
+      this.note("dropped", `rejected by ${decision.by}`, candidate.slot, candidate.text, candidate.intent);
+      return;
+    }
+    const text = decision.text.replace(/\s+/g, " ").trim();
+    if (text !== "" && text !== candidate.text) {
+      this.saveEdit(candidate, text, decision.by);
+      candidate.text = text;
+      candidate.intent = deriveIntent(text, candidate.plan);
+      this.reviewCounts.edited += 1;
+    }
+    candidate.review = "approved";
+    candidate.reviewedBy = decision.by;
+    candidate.expiresAt = Date.now() + REVIEW_POLICY.approvedWindowMs;
+    this.reviewCounts.approved += 1;
+    // The send clock may be sleeping on a "waiting for approval" retry.
+    this.nextSendAt = Math.min(this.nextSendAt, Date.now());
+  }
+
+  /** Reviewers' edits, kept as examples of what they wanted instead. */
+  private saveEdit(candidate: Candidate, edited: string, by: string): void {
+    try {
+      const dir = this.userDataDirectory();
+      mkdirSync(dir, { recursive: true });
+      const entry = {
+        at: Date.now(),
+        channel: this.store.channel.trim().toLowerCase(),
+        login: candidate.login,
+        act: candidate.plan.act,
+        original: candidate.text,
+        edited,
+        by,
+      };
+      appendFileSync(join(dir, "review-edits.jsonl"), JSON.stringify(entry) + "\n", "utf8");
+    } catch {
+      // Losing an example must never stop a message.
+    }
+  }
+
+  private reviewStatus(now: number): ReviewStatus | null {
+    if (!this.isRunning || !this.review) return null;
+    const all = this.buffer.all().filter((c) => c.expiresAt > now);
+    return {
+      configured: this.reviewConfigured(),
+      connected: this.review.connected,
+      reviewers: this.review.reviewers,
+      waiting: all.filter((c) => c.review === "pending").length,
+      ready: all.filter((c) => c.review === "approved").length,
+      ...this.reviewCounts,
+      lastError: this.review.lastError,
+    };
+  }
+
+  /** Why nothing approved is ready, in the words the panel shows. */
+  private reviewHold(now: number): string {
+    const link = this.review;
+    if (!link || !link.connected) return `can't reach the review page${link?.lastError ? ` (${link.lastError})` : ""}`;
+    if (link.reviewers.length === 0) return "nobody has the review page open";
+    const waiting = this.buffer.all().filter((c) => c.review === "pending" && c.expiresAt > now).length;
+    return waiting === 0 ? "writing messages for review" : `waiting for approval (${waiting} on the review page)`;
   }
 
   public setCadenceMode(_mode: CadenceMode): void {
@@ -713,6 +882,7 @@ export class BotManager {
         recording: this.recorder.currentFile(),
       },
       realised: this.metrics.report(profile),
+      review: this.reviewStatus(Date.now()),
     };
   }
 
@@ -753,6 +923,14 @@ export class BotManager {
     }
     if (this.room.size === 0) return "No chat messages read yet.";
     if (this.lastBlockReason) return "Waiting on Twitch — " + this.lastBlockReason + ".";
+    if (this.reviewing()) {
+      if (!this.reviewConfigured()) return "Review first needs the review page address and key. Add them in Auto Mode settings.";
+      const now = Date.now();
+      if (!this.buffer.all().some((c) => c.review === "approved" && c.expiresAt > now)) {
+        const why = this.reviewHold(now);
+        return why[0]!.toUpperCase() + why.slice(1) + ".";
+      }
+    }
     if (this.lastHoldKind === "semantic" && this.lastHold) return "Adaptive hold — " + this.lastHold + ".";
     if (this.lastHoldKind === "starved" && this.starvingSince !== null) return "Waiting for candidates.";
     if (this.lastHoldKind === "account" && this.lastHold) return this.lastHold[0]!.toUpperCase() + this.lastHold.slice(1) + ".";
@@ -1225,6 +1403,21 @@ export class BotManager {
     return Math.max(floor, Math.ceil((p95 + 500) / mean));
   }
 
+  /**
+   * Review first refills on what reviewers have to choose from, not on what
+   * the send clock needs, and writes nothing nobody is there to read.
+   * Null when a batch is due.
+   */
+  private reviewGenerationHold(now: number): string | null {
+    if (!this.reviewConfigured()) return "Review first needs the review page address and key";
+    if (!this.review?.connected) return this.reviewHold(now);
+    if (this.review.reviewers.length === 0) return "nobody has the review page open";
+    if (this.buffer.size() >= REVIEW_POLICY.maxWaiting) return `${REVIEW_POLICY.maxWaiting} messages already waiting for review`;
+    const waiting = this.buffer.all().filter((c) => c.review === "pending" && c.expiresAt > now).length;
+    if (waiting >= REVIEW_POLICY.keepReady) return "enough messages waiting for review";
+    return null;
+  }
+
   /** How many plans the next batch should carry, from cadence and measured latency. */
   private batchSize(eligible: number): number {
     const { min, max } = this.intervalMs();
@@ -1255,7 +1448,13 @@ export class BotManager {
     if (now - this.lastGenerationFailedAt < BUFFER_POLICY.failureBackoffMs) return;
     const depth = this.validCandidates(now);
     const starved = depth === 0 && now >= this.nextSendAt;
-    if (!starved && depth > this.refillDepth()) return;
+    if (this.reviewing()) {
+      const hold = this.reviewGenerationHold(now);
+      if (hold) {
+        this.lastGenerationHold = hold;
+        return;
+      }
+    } else if (!starved && depth > this.refillDepth()) return;
     const warrant = this.generationWarrant(now);
     if (!warrant.ok) {
       this.lastGenerationHold = warrant.reason;
@@ -1295,7 +1494,9 @@ export class BotManager {
       room: this.room,
       stream: this.stream,
       profile,
-      count: this.batchSize(eligible.length),
+      count: this.reviewing()
+        ? Math.max(1, Math.min(this.batchSize(eligible.length), REVIEW_POLICY.maxWaiting - this.buffer.size()))
+        : this.batchSize(eligible.length),
       realisedEmojiRate: this.metrics.recentEmojiRate(),
       intervalMs: (this.intervalMs().min + this.intervalMs().max) / 2,
       avoid,
@@ -1406,7 +1607,13 @@ export class BotManager {
       }
       seenTexts.add(key);
       const intent = deriveIntent(text, plan);
-      this.buffer.add(plan, text, intent, Date.now());
+      const candidate = this.buffer.add(plan, text, intent, Date.now());
+      if (this.reviewing()) {
+        // The reviewer's window replaces the plan's own freshness; the
+        // semantic invalidation rules still withdraw it if chat moves on.
+        candidate.review = "pending";
+        candidate.expiresAt = candidate.createdAt + this.store.reviewWaitSeconds * 1000;
+      }
       valid += 1;
     }
 
@@ -1480,6 +1687,9 @@ export class BotManager {
     if (this.store.slots.length === 0) return { reason: "no account slots are set up", kind: "config" };
     if (this.sendableSlots.size === 0) return { reason: "no slot is signed in to Twitch", kind: "platform" };
     if (this.room.size === 0) return { reason: "no chat read yet", kind: "platform" };
+    if (this.reviewing() && !this.reviewConfigured()) {
+      return { reason: "Review first needs the review page address and key", kind: "config" };
+    }
     if (this.activeChatters() < this.store.minChatters) {
       return { reason: `waiting for people in chat (${this.activeChatters()} of ${this.store.minChatters})`, kind: "config" };
     }
@@ -1524,7 +1734,15 @@ export class BotManager {
       }
     }
 
-    if (this.validCandidates(now) === 0) {
+    if (this.reviewing()) {
+      const ready = this.buffer.all().some((c) => c.review === "approved" && c.expiresAt > now);
+      if (!ready) {
+        // Not starvation: the send clock is waiting on people, not the model.
+        this.generationPass("review");
+        this.hold({ reason: this.reviewHold(now), kind: "starved" }, RETRY_MS.account);
+        return;
+      }
+    } else if (this.validCandidates(now) === 0) {
       this.beginStarvation(now);
       this.generationPass("starved");
       this.hold(
@@ -1534,7 +1752,7 @@ export class BotManager {
       return;
     }
 
-    const candidate = this.buffer.pick({ now, room: this.room, canSend: (slot) => this.canSend(slot, now) });
+    const candidate = this.buffer.pick({ now, room: this.room, canSend: (slot) => this.canSend(slot, now), approvedOnly: this.reviewing() });
     if (!candidate) {
       const reasons = this.store.slots
         .filter((slot) => this.sendableSlots.has(slot))

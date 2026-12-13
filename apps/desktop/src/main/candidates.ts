@@ -25,6 +25,9 @@ export interface Candidate {
   decisiveVersion: number;
   groundingVersion: number;
   expiresAt: number;
+  /** Review first: waiting on the review page, or approved there. Unset when not reviewing. */
+  review?: "pending" | "approved";
+  reviewedBy?: string;
 }
 
 export type InvalidReason =
@@ -180,7 +183,7 @@ export class CandidateBuffer {
    * The candidate to send now, or null. Prefers the account that can send,
    * then the act the room's phase wants, then whatever expires soonest.
    */
-  pick(ctx: { now: number; room: Room; canSend: (slot: number) => boolean; random?: () => number }): Candidate | null {
+  pick(ctx: { now: number; room: Room; canSend: (slot: number) => boolean; random?: () => number; approvedOnly?: boolean }): Candidate | null {
     const random = ctx.random ?? Math.random;
     const phase = ctx.room.reaction(ctx.now).phase;
     let best: Candidate | null = null;
@@ -190,6 +193,8 @@ export class CandidateBuffer {
       // pruning, so the buffer can hold a candidate that aged out in the last
       // half second, and the send clock must never pick it.
       if (candidate.expiresAt <= ctx.now) continue;
+      // Review first: nothing a reviewer has not approved ever reaches chat.
+      if (ctx.approvedOnly && candidate.review !== "approved") continue;
       if (!ctx.canSend(candidate.slot)) continue;
       const plan = candidate.plan;
       let score = 1;

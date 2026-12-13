@@ -526,6 +526,104 @@ const row = (over) => ({ identity: "twitch", id: over.id, at: over.at ?? Date.no
     check("stop() clears every timer", bot.getStatus().running === false);
   }
 
+  // ---------------------------------------------------------------------------------
+  scenario("O. Review first: nothing posts until a reviewer approves it (real clock, fake review page)");
+  {
+    const { BotManager, REVIEW_POLICY } = require(path.join(h.dist, "bot.js"));
+    const recording = h.loadRecording(path.join(__dirname, "fixtures", "synthetic-active-room.jsonl"), { minutes: 4 });
+    const shift = Date.now() - recording.from;
+    for (const line of recording.lines) line.at += shift;
+    const logins = Array.from({ length: 6 }, (_, i) => `ourbot${i + 1}`);
+    const random = h.seededRandom(47);
+    const views = h.makeFakeViews({ recording, logins, random, meta: recording.meta, sendMs: () => 60 });
+    const innerReadChat = views.readChat;
+    views.readChat = async (limit) => {
+      views.releaseUntil(Date.now());
+      return innerReadChat(limit);
+    };
+    const provider = h.makeFakeProvider({ random, medianMs: 300, sigma: 0.2 });
+
+    // The page, reduced to what the desktop sees of it.
+    const page = { pending: new Map(), decisions: [], reviewers: ["sam"], ver: 0, calls: 0, maxPending: 0, badAuth: 0 };
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      page.calls += 1;
+      if (init.headers.authorization !== "Bearer test-key") page.badAuth += 1;
+      const body = JSON.parse(init.body);
+      for (const id of body.withdraw) page.pending.delete(id);
+      const accepted = [];
+      for (const item of body.push) {
+        if (page.pending.size >= REVIEW_POLICY.maxWaiting) break;
+        page.pending.set(item.id, item);
+        accepted.push(item.id);
+      }
+      page.maxPending = Math.max(page.maxPending, page.pending.size);
+      const decisions = page.decisions.splice(0);
+      return { ok: true, status: 200, json: async () => ({ ver: ++page.ver, decisions, reviewers: page.reviewers, accepted }) };
+    };
+    const decide = (item, action, text) => {
+      page.pending.delete(item.id);
+      page.decisions.push({ id: item.id, action, text, by: "sam", at: Date.now() });
+    };
+
+    const store = {
+      channel: recording.channel,
+      slots: logins.map((_, i) => i + 1),
+      minChatters: 1,
+      minInterval: 1,
+      maxInterval: 2,
+      autoModeEnabled: true,
+      cadenceMode: "strict",
+      recordSessions: false,
+      transcriptFile: null,
+      reviewFirst: true,
+      reviewUrl: "http://review.test",
+      reviewKey: "test-key",
+      reviewWaitSeconds: 45,
+    };
+    const bot = new BotManager(views, store, provider, () => {});
+    bot.setAccounts(store.slots.map((slot, i) => ({ slot, login: logins[i] })));
+    views.releaseUntil(Date.now());
+    bot.start();
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await wait(5_000);
+      const waitingFirst = [...page.pending.values()];
+      check("messages reach the review page", waitingFirst.length > 0, `${waitingFirst.length} waiting`);
+      check("nothing posts before anyone approves", views.sends.length === 0, `${views.sends.length} sent`);
+      check("never more than the waiting limit on the page", page.maxPending <= REVIEW_POLICY.maxWaiting, `max ${page.maxPending}`);
+      check("each item carries the chat it answers", waitingFirst.every((item) => Array.isArray(item.context) && item.context.length > 0));
+      check("the desktop key is sent with every call", page.badAuth === 0, `${page.badAuth} calls without it`);
+      const status = bot.getStatus();
+      check("status reports the reviewer and the queue", status.review && status.review.connected && status.review.reviewers[0] === "sam" && status.review.waiting > 0, JSON.stringify(status.review));
+      check("the hold names the wait", /waiting for approval/i.test(status.holdReason ?? ""), String(status.holdReason));
+
+      const [toEdit, toReject] = waitingFirst;
+      decide(toEdit, "approve", "edited by the reviewer");
+      if (toReject) decide(toReject, "reject", "");
+      await wait(3_000);
+      const sent = views.sends.filter((x) => x.ok).map((x) => x.text);
+      check("the approved message posts, with the reviewer's edit", sent.includes("edited by the reviewer"), JSON.stringify(sent));
+      check("only approved messages post", sent.length === 1, `${sent.length} sent`);
+      check("the rejected message never posts", !toReject || !sent.includes(toReject.text));
+      const after = bot.getStatus().review;
+      check("approvals, rejections and edits are counted", after.approved === 1 && after.edited === 1 && after.rejected === (toReject ? 1 : 0), JSON.stringify(after));
+
+      // Everyone closes the page: nothing more is written for nobody.
+      page.reviewers = [];
+      const callsBefore = provider.calls ?? null;
+      await wait(2_500);
+      const generation = bot.getStatus().generation;
+      check("with nobody reviewing, generation holds and says why", /nobody has the review page open/.test(generation.refillHold ?? ""), String(generation.refillHold));
+      void callsBefore;
+    } finally {
+      bot.stop();
+      await wait(500);
+      globalThis.fetch = realFetch;
+    }
+    check("stopping takes everything off the review page", page.pending.size === 0, `${page.pending.size} left`);
+  }
+
   console.log(`\n${passed} passed, ${failures.length} failed`);
   for (const f of failures) console.log("  - " + f);
   process.exit(failures.length === 0 ? 0 : 1);

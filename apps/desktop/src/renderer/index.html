@@ -56,6 +56,17 @@
                only way to find out is to open the settings panel. -->
           <span id="auto-warn" class="auto-warn hidden" title="">!</span>
         </div>
+        <!-- Review first: every message waits on the Chat review page until a
+             reviewer approves it. The reading beside it says whether anyone
+             is there to approve. -->
+        <div class="review-toggle">
+          <label for="review-first-checkbox">Review first</label>
+          <input type="checkbox" id="review-first-checkbox">
+          <span id="review-online" class="review-online hidden" role="status" aria-live="polite">
+            <span class="review-dot" aria-hidden="true"></span>
+            <span id="review-online-text"></span>
+          </span>
+        </div>
         <div id="auto-mode-settings-popover" class="popover hidden" role="dialog" aria-labelledby="auto-settings-title">
           <div class="panel-head">
             <h3 id="auto-settings-title">Auto Mode</h3>
@@ -126,6 +137,39 @@
                 </summary>
                 <p class="help" id="room-refresh-help"></p>
               </details>
+            </section>
+
+            <section class="panel-section" aria-labelledby="review-title">
+              <div class="section-head">
+                <h4 id="review-title">Review first</h4>
+                <span id="review-state" class="pill">Off</span>
+              </div>
+              <p class="help">
+                Messages go to your review page and only post once someone approves them there.
+                Turn it on with the Review first switch at the top.
+              </p>
+              <p id="review-status" class="help hidden"></p>
+
+              <div class="field">
+                <label class="label" for="review-url">Review page address</label>
+                <input id="review-url" name="review-url" type="text" inputmode="url" spellcheck="false"
+                       autocomplete="off" placeholder="https://your-review.vercel.app" />
+              </div>
+              <div class="field">
+                <label class="label" for="review-key">Desktop key</label>
+                <input id="review-key" name="review-key" type="password" spellcheck="false" autocomplete="off" />
+                <p class="help" id="review-key-help">The DESKTOP_KEY set on the review page in Vercel.</p>
+              </div>
+              <div class="field">
+                <label class="label" for="review-wait">Time to review</label>
+                <div class="field-inline">
+                  <input id="review-wait" name="review-wait" type="number" inputmode="numeric" min="15" max="120" step="5"
+                         autocomplete="off" />
+                  <span class="range-unit">seconds</span>
+                </div>
+                <p class="help">A message nobody approves in time is dropped. Chat moves on fast.</p>
+              </div>
+              <p id="review-error" class="error hidden" role="alert"></p>
             </section>
 
             <section class="panel-section" aria-labelledby="claude-title">

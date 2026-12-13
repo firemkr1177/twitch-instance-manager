@@ -330,7 +330,7 @@ input[type="checkbox"] {
 }
 
 input::placeholder {
-  color: var(--ash);
+  color: var(--mute); /* --ash measured 3.5:1 on the input fill, under AA */
 }
 
 .field {
@@ -1024,7 +1024,58 @@ body:has(#auto-mode-settings-popover:not(.hidden)) .rail-empty {
   align-self: stretch;
   display: flex;
   align-items: center;
+  gap: 8px;
 }
+
+/* Review first: same pill as Auto Mode, with a reading of who is reviewing. */
+.review-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--body);
+  font-size: 13px;
+}
+
+.review-toggle label,
+.review-toggle input {
+  cursor: pointer;
+}
+
+.review-toggle input {
+  margin: 0;
+}
+
+.review-online {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--hairline-strong);
+  color: var(--mute);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.review-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ash);
+}
+
+.review-online.ok { color: var(--ok); }
+.review-online.ok .review-dot { background: var(--ok); }
+.review-online.warn { color: var(--warn); }
+.review-online.warn .review-dot { background: var(--warn); }
+.review-online.bad { color: var(--danger-text); }
+.review-online.bad .review-dot { background: var(--danger-text); }
 
 .auto-mode-toggle {
   display: flex;

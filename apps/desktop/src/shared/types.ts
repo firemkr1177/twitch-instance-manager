@@ -544,6 +544,23 @@ export interface BotStatus {
   stream: StreamStatus | null;
   /** Realised-output measurement for sent messages. */
   realised: RealisedStatus | null;
+  /** Review first, or null while it is off or auto mode is not running. */
+  review: ReviewStatus | null;
+}
+
+export interface ReviewStatus {
+  configured: boolean;
+  connected: boolean;
+  /** Names of the reviewers with the page open. */
+  reviewers: string[];
+  /** On the page now. */
+  waiting: number;
+  /** Approved and queued for the send clock. */
+  ready: number;
+  approved: number;
+  rejected: number;
+  edited: number;
+  lastError: string | null;
 }
 
 export interface AppState {
@@ -556,6 +573,13 @@ export interface AppState {
   /** Distinct non-bot chatters that must be talking before auto mode posts. */
   minChatters: number;
   cadenceMode: CadenceMode;
+  review: {
+    enabled: boolean;
+    url: string;
+    /** The key itself never leaves the main process. */
+    keySet: boolean;
+    waitSeconds: number;
+  };
   claude: ClaudeStatus;
   bot: BotStatus;
   provider: {
@@ -609,6 +633,14 @@ export interface StoredConfig {
    */
   bridgeManualTokenEncrypted: string | null;
   bridgeUsage: ProviderUsageStats;
+  /** Review first: messages wait on the Chat review page until someone approves them. */
+  reviewFirst: boolean;
+  /** The review page's address, e.g. https://tim-review.vercel.app. No trailing slash. */
+  reviewUrl: string;
+  /** The page's DESKTOP_KEY. Only lets this app add messages and read decisions. */
+  reviewKey: string;
+  /** How long a message waits for a reviewer before it is dropped. */
+  reviewWaitSeconds: number;
 }
 
 export const EMPTY_CLAUDE_USAGE: ClaudeUsage = {

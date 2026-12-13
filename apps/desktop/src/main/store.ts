@@ -50,7 +50,33 @@ const DEFAULTS: StoredConfig = {
   bridgeLeanSystemPrompt: true,
   bridgeManualTokenEncrypted: null,
   bridgeUsage: { ...EMPTY_PROVIDER_USAGE },
+  reviewFirst: false,
+  reviewUrl: "",
+  reviewKey: "",
+  reviewWaitSeconds: 45,
 };
+
+export const REVIEW_WAIT_RANGE = { min: 15, max: 120 };
+
+/**
+ * A review page address, normalised, or null when it is not one. HTTPS, or
+ * plain HTTP on this machine for a page under `npm run dev`.
+ */
+export function normaliseReviewUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (trimmed === "") return "";
+  try {
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+const clampReviewWait = (value: number): number =>
+  Math.round(Math.min(REVIEW_WAIT_RANGE.max, Math.max(REVIEW_WAIT_RANGE.min, value)));
 
 const number = (value: unknown, fallback: number): number =>
   typeof value === "number" && Number.isFinite(value) ? value : fallback;
@@ -128,6 +154,10 @@ export class Store {
               : DEFAULTS.bridgeEffort,
         bridgeLeanSystemPrompt:
           typeof raw.bridgeLeanSystemPrompt === "boolean" ? raw.bridgeLeanSystemPrompt : DEFAULTS.bridgeLeanSystemPrompt,
+        reviewFirst: raw.reviewFirst === true,
+        reviewUrl: typeof raw.reviewUrl === "string" ? normaliseReviewUrl(raw.reviewUrl) ?? "" : "",
+        reviewKey: typeof raw.reviewKey === "string" ? raw.reviewKey.trim() : "",
+        reviewWaitSeconds: clampReviewWait(number(raw.reviewWaitSeconds, DEFAULTS.reviewWaitSeconds)),
         bridgeManualTokenEncrypted:
           typeof raw.bridgeManualTokenEncrypted === "string" ? raw.bridgeManualTokenEncrypted : null,
         bridgeUsage: readProviderUsage(raw.bridgeUsage),
@@ -270,6 +300,43 @@ export class Store {
     this.data.bridgeEffort = effort;
     this.data.bridgeLeanSystemPrompt = leanSystemPrompt;
     this.write();
+  }
+
+  // --- review first ---------------------------------------------------------
+
+  get reviewFirst(): boolean {
+    return this.data.reviewFirst;
+  }
+
+  setReviewFirst(enabled: boolean): void {
+    this.data.reviewFirst = enabled === true;
+    this.write();
+  }
+
+  get reviewUrl(): string {
+    return this.data.reviewUrl;
+  }
+
+  get reviewKey(): string {
+    return this.data.reviewKey;
+  }
+
+  get reviewWaitSeconds(): number {
+    return this.data.reviewWaitSeconds;
+  }
+
+  /**
+   * Saves the review page settings. `key` null keeps the stored key. Returns
+   * false, saving nothing, when the address is not a usable one.
+   */
+  setReviewConfig(url: string, key: string | null, waitSeconds: number): boolean {
+    const normalised = normaliseReviewUrl(url);
+    if (normalised === null) return false;
+    this.data.reviewUrl = normalised;
+    if (key !== null) this.data.reviewKey = key.trim();
+    this.data.reviewWaitSeconds = clampReviewWait(Number.isFinite(waitSeconds) ? waitSeconds : DEFAULTS.reviewWaitSeconds);
+    this.write();
+    return true;
   }
 
   get recordSessions(): boolean {
